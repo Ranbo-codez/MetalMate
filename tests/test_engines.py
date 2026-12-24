@@ -11,6 +11,7 @@ import sys
 import tarfile
 import tempfile
 import threading
+import time
 import unittest
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
@@ -341,6 +342,81 @@ class SwitchingTest(unittest.TestCase):
         self.assertEqual((first.engine, second.engine), ("AlphaFish", "BetaFish"))
         self.assertEqual(second.board.move_stack, board.move_stack, "the new engine got the whole game")
         self.assertNotEqual(first.lines[0].move, second.lines[0].move)
+
+
+class QuickReplyTest(unittest.TestCase):
+    """A new position doesn't wait for the engine to finish thinking about the old one."""
+
+    def worker(self, *flags):
+        worker, self.results, self.errors = EngineWorker(), [], []
+        self.addCleanup(worker.shutdown)
+        worker.finished.connect(self.results.append)
+        worker.failed.connect(self.errors.append)
+        reg = EngineRegistry(Path(tempfile.mkdtemp()) / "engines.json")
+        reg.add_engine("Slow", fake_cmd("SlowFish", "--slow", *flags))
+        worker.configure(reg.config_for(reg.profiles()[0].id)[0])
+        worker.analyse(0, chess.Board(), 0.05, 1)  # so the engine is up and running
+        self.assertTrue(wait_for(lambda: self.results))
+        self.results.clear()
+        return worker
+
+    def tokens(self):
+        return [a.token for a in self.results]
+
+    def after(self, san):
+        board = chess.Board()
+        board.push_san(san)
+        return board
+
+    def test_the_old_search_is_cut_short(self):
+        worker = self.worker()
+        worker.analyse(1, chess.Board(), 20, 2)
+        time.sleep(0.4)
+        worker.analyse(2, self.after("e4"), 0.05, 2)
+        self.assertTrue(wait_for(lambda: 2 in self.tokens(), timeout=5), "still busy with the old position")
+        self.assertEqual(self.tokens(), [1, 2], "what the old search had found is kept for the game review")
+        old, new = self.results
+        self.assertEqual(old.board.move_stack, [])
+        self.assertEqual(new.board.fen(), self.after("e4").fen())
+        self.assertIn(new.lines[0].move, new.board.legal_moves, "the arrow belongs to the new position")
+        self.assertEqual(self.errors, [])
+
+    def test_a_search_with_no_time_to_think_is_not_kept(self):
+        worker = self.worker()
+        for token, san in enumerate(("e4", "d4", "c4", "Nf3"), start=1):
+            worker.analyse(token, self.after(san), 20, 2)
+            time.sleep(0.01)
+        worker.analyse(9, self.after("g3"), 0.2, 2)
+        self.assertTrue(wait_for(lambda: 9 in self.tokens(), timeout=5))
+        self.assertEqual(self.tokens(), [9])
+        self.assertEqual(self.errors, [])
+
+    def test_the_new_search_gets_its_full_time(self):
+        worker = self.worker()
+        worker.analyse(1, chess.Board(), 20, 2)
+        time.sleep(0.2)
+        began = time.monotonic()
+        worker.analyse(2, self.after("e4"), 0.6, 2)
+        self.assertTrue(wait_for(lambda: 2 in self.tokens(), timeout=5))
+        self.assertGreater(time.monotonic() - began, 0.55, "the stop was meant for the old search only")
+
+    def test_an_engine_that_ignores_stop_still_answers(self):
+        worker = self.worker("--deaf")
+        worker.analyse(1, chess.Board(), 0.8, 2)
+        time.sleep(0.2)
+        worker.analyse(2, self.after("e4"), 0.05, 2)
+        self.assertTrue(wait_for(lambda: 2 in self.tokens(), timeout=5))
+        self.assertEqual(self.tokens(), [1, 2])
+        self.assertEqual(self.errors, [])
+
+    def test_quitting_does_not_wait_for_the_engine(self):
+        worker = self.worker()
+        worker.analyse(1, chess.Board(), 20, 2)
+        time.sleep(0.2)
+        began = time.monotonic()
+        worker.shutdown()
+        self.assertLess(time.monotonic() - began, 2)
+        self.assertFalse(worker._thread.is_alive())
 
 
 if __name__ == "__main__":

@@ -39,8 +39,10 @@ ENGINES_DIR = DATA_DIR / "engines"            # engines downloaded by MetalMate
 SNAPSHOT_DIR = DATA_DIR / "snapshots"
 DEBUG_DIR = DATA_DIR / "debug"
 DB_PATH = DATA_DIR / "games.sqlite3"
-DEFAULT_TEXT_DIR = Path.home() / "Documents" / "MetalMate Games"
-LEGACY_TEXT_DIR = Path.home() / "Documents" / "Chess Helper Games"
+# With a data folder of its own (tests), nothing MetalMate writes may reach the real documents.
+_DOCUMENTS = DATA_DIR if os.environ.get("METALMATE_DATA") else Path.home() / "Documents"
+DEFAULT_TEXT_DIR = _DOCUMENTS / "MetalMate Games"
+LEGACY_TEXT_DIR = _DOCUMENTS / "Chess Helper Games"
 
 # Where a downloaded or packaged Stockfish usually ends up. Apps launched from Finder get a
 # minimal PATH, so Homebrew's folders are listed explicitly.

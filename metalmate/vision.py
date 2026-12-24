@@ -119,6 +119,17 @@ def _backgrounds(squares: np.ndarray) -> np.ndarray:
     return bg
 
 
+def highlighted_squares(img: np.ndarray, white_bottom: bool) -> set[chess.Square]:
+    """Squares coloured differently from the others of their shade: the last move, on sites that mark it."""
+    own = _ring_mode(split_squares(img)[:, RING_MASK])
+    out = set()
+    for parity in (False, True):
+        idx = np.flatnonzero(_PARITY == parity)
+        off = np.linalg.norm(own[idx] - np.median(own[idx], axis=0), axis=1)
+        out |= {image_to_square(i // 8, i % 8, white_bottom) for i in idx[off > BG_TOL].tolist()}
+    return out
+
+
 def _silhouettes(squares: np.ndarray) -> np.ndarray:
     """Boolean piece masks: everything not flood-reachable from the square's edge through
     background-coloured pixels. Filling from the edge (rather than thresholding) keeps the

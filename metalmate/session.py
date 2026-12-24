@@ -33,7 +33,7 @@ from .speech import Speaker, hint_words, move_words
 from .storage import GameStore, opponent_from_title
 from .tracker import GameTracker, is_continuation
 from .vision import (BLANK, MAX_GRID_OFFSET, CalibrationError, GridError, calibrate, explain_calibration_failure,
-                     find_board, grid_misalignment, recognize)
+                     find_board, grid_misalignment, highlighted_squares, recognize)
 
 TRACE = bool(os.environ.get("METALMATE_TRACE"))  # diagnostic log of every frame and guide update
 
@@ -41,6 +41,7 @@ HIDE_DELAY_MS = 80
 RECHECK_MS = 180        # an unexplained frame (a piece mid-move, several quick moves) is looked at again this soon
 OPPONENT_INTERVAL_S = 0.5  # while waiting for the opponent's move, look at least this often
 STALE_S = 1.5           # unsure of the position this long: clear the arrows rather than show outdated ones
+TAKEBACK_PLIES = 6      # moves replaced after a takeback; beyond this it's a new game that starts the same way
 AUTO_DEBUG_FRAMES = 5   # frames saved (locally) per session when the board can't be read, for diagnosis
 OPPONENT_COLOR = "#f87171"
 OTHER_COLORS = ["#60a5fa", "#fbbf24", "#c084fc", "#f472b6"]
@@ -180,6 +181,7 @@ class LiveSession(QObject):
         # counting across them.
         self._game_key = 0              # changes for every new game (evals are keyed by it)
         self.game_id: int | None = None
+        self._over_id: int | None = None  # this game's record, once the game ended on the board
         self.segment_start_fen = chess.STARTING_FEN
         self.segment_mid_game = False
         self._ply_base = 0              # plies recorded before the current segment
@@ -715,12 +717,13 @@ class LiveSession(QObject):
             return
         self._start_frames = 0
 
-        before = self.tracker.board.copy()
+        before, latest = self.tracker.board.copy(), self.tracker.latest()
         placement = rec.placement(self.white_bottom)
         seen, frames = self._away_seen
         self._away_seen = (placement, frames + 1 if seen == placement else 1)
         allow = not away or self._away_seen[1] >= needed
-        result = self.tracker.update(placement, fallback_turn=self.my_color(), allow_resync=allow)
+        result = self.tracker.update(placement, fallback_turn=self.my_color(), allow_resync=allow,
+                                     highlighted=lambda: highlighted_squares(img, self.white_bottom))
         if result.kind in ("pending", "invalid", "changing"):
             self._mark_unsure()
             if not away:
@@ -736,21 +739,31 @@ class LiveSession(QObject):
                 folder.mkdir(exist_ok=True)
                 Image.fromarray(img).save(folder / f"{time.strftime('%H%M%S')}-{int(time.time() * 1000) % 1000:03d}"
                                                    f"-{result.kind}.png")
-        if result.kind in ("moves", "same"):
+        if result.kind in ("moves", "same", "takeback"):
             self._note_lost(False)
         if result.kind == "moves":
             if result.turn_corrected:
                 self._turn_corrected(len(result.moves))
-            self._record_moves(len(result.moves), img)
-            if result.filled_gap:
+            self._record_moves(len(result.moves), img, result.redone, result.replaced)
+            if result.redone == len(result.moves):
+                self.set_status("Forward again in the game.", "ok")
+            elif result.filled_gap:
                 self.set_status(f"Caught up on {len(result.moves)} moves played while the board was out of view.", "ok")
             else:
                 self.set_status("Detected " + ", ".join(result.moves), "ok")
-            self._announce_opponent(result.moves)
+            self._announce_opponent(result.moves[result.redone:])
+            self._position_changed()
+        elif result.kind == "takeback":
+            # Taken back, or only looking back: the record keeps these moves until another one is played.
+            del self.history[-result.undone:]
+            self.log.info("back %d plies, to ply %d", result.undone, self.current_ply())
+            self.set_status(f"Went back {result.undone} move{'s' if result.undone != 1 else ''}. Following from here.",
+                            "ok")
             self._position_changed()
         elif result.kind == "resync":
-            if (self.history or before.move_stack) and is_continuation(before, placement):
-                self._continue_after_gap(before)
+            known = self._known_part(before, latest, placement)
+            if known is not None:
+                self._continue_after_gap(known)
                 self.set_status("Lost track of a few moves, so I carried on in the same game from what's on screen.",
                                 "warn")
             else:
@@ -777,6 +790,7 @@ class LiveSession(QObject):
     def _begin_game(self, fen: str, mid_game: bool) -> None:
         self._game_key += 1
         self.game_id = None
+        self._over_id = None
         self.segment_start_fen = fen
         self.segment_mid_game = mid_game
         self._ply_base = 0
@@ -791,6 +805,24 @@ class LiveSession(QObject):
 
     # Backwards-compatible name used by the self-test and older code paths.
     _begin_segment = _begin_game
+
+    def _known_part(self, before: chess.Board, latest: chess.Board, placement: str) -> chess.Board | None:
+        """After a jump to `placement`: the board up to which the record still holds, or None if this is
+        another game. `before` is where we were, `latest` includes moves taken back or looked back past."""
+        if not self.history and not before.move_stack:
+            return None
+        ahead = latest.move_stack[len(before.move_stack):]
+        if is_continuation(latest, placement):  # only looked back; the game went on from its latest move
+            replay = before.copy()
+            for move in ahead:
+                self.history.append(replay.san(move))
+                replay.push(move)
+            return latest
+        if not is_continuation(before, placement) or len(ahead) > TAKEBACK_PLIES:
+            return None
+        if ahead:
+            self._drop_from(self._ply_base + len(before.move_stack) + 1)
+        return before
 
     def _continue_after_gap(self, before: chess.Board) -> None:
         """Same game, new segment: plies keep counting from where we were. `before` is the board
@@ -829,19 +861,32 @@ class LiveSession(QObject):
                 self.store.set_eval(self.game_id, ply, *raw)
         return self.game_id
 
-    def _record_moves(self, count: int, img) -> None:
+    def _last_moves(self, count: int) -> list[tuple[chess.Move, str, str]]:
+        """(move, SAN, FEN after it) for the last `count` moves on the tracked board."""
         board = self.tracker.board
         replay = board.copy()
         for _ in range(count):
             replay.pop()
-        new = []
-        for move in board.move_stack[-count:]:
+        out = []
+        for move in board.move_stack[len(board.move_stack) - count:]:
             san = replay.san(move)
             replay.push(move)
-            new.append((move, san, replay.fen()))
-        self.history.extend(san for _, san, _ in new)
+            out.append((move, san, replay.fen()))
+        return out
+
+    def _record_moves(self, count: int, img, redone: int = 0, replaced: int = 0) -> None:
+        """Record the last `count` moves. The first `redone` of them are in the record already; the others
+        take the place of `replaced` moves that were taken back."""
+        board = self.tracker.board
+        self.history.extend(san for _, san, _ in self._last_moves(count))
         if not self._game_title:
             self._game_title = self.window_title  # the tab this game is being played on
+        count -= redone
+        if count == 0:
+            return
+        if replaced:
+            count = self._replace_moves(count, replaced)
+        new = self._last_moves(count)
         gid = self._ensure_game()
         if gid is None:
             return
@@ -858,6 +903,47 @@ class LiveSession(QObject):
         if board.is_game_over():
             self._finish_record()
         self.library_changed.emit()
+
+    def _replace_moves(self, count: int, replaced: int) -> int:
+        """The last `count` moves were played instead of `replaced` moves that were taken back. Makes room
+        for them in the record and returns how many of the last moves still have to be recorded."""
+        gid = self.game_id if self.game_id is not None else self._over_id
+        gone = gid is not None and self.store.game(gid) is None
+        if replaced > TAKEBACK_PLIES or gone:
+            # Nobody takes back that much. More likely the last game's record was only looked at, or its
+            # start went by unseen, and this is a new game that begins the same way. Leave the old one be.
+            if gid is not None and not gone and gid == self.game_id:
+                g = self.store.game(gid)
+                self.store.finish_game(gid, g.result, g.termination)
+            start = self.tracker.board.root().fen()
+            self._begin_game(start, mid_game=start != chess.STARTING_FEN)
+            count = len(self.tracker.board.move_stack)
+            self.history = [san for _, san, _ in self._last_moves(count)]
+            self.log.info("a different game from ply %d on: new record", count)
+            return count
+        self._drop_from(self.current_ply() - count + 1)
+        return count
+
+    def _drop_from(self, ply: int) -> None:
+        """The moves from `ply` on were taken back and others were played: forget them."""
+        gid = self.game_id if self.game_id is not None else self._over_id
+        for known in (self.evals, self._raw_evals):
+            for p in [p for p in known if p >= ply]:
+                del known[p]
+        for token in [t for t, (_, p) in self._token_ply.items() if p >= ply]:
+            del self._token_ply[token]  # an answer about a position that never happened
+        later = [p for p in self.engine_marks if p >= ply]
+        if later:
+            label = self.engine_marks[max(later)]
+            for p in later:
+                del self.engine_marks[p]
+            self.engine_marks[ply - 1] = label
+        if gid is not None:
+            self.game_id = gid  # a finished game (say, checkmate taken back) goes on
+            self.store.replace_from(gid, ply)
+            if ply <= 30:
+                self.store.set_opening(gid, "")
+        self.log.info("taken back and replaced from ply %d", ply)
 
     def _write_text(self, gid: int | None) -> None:
         if gid is None or not self.settings.save_text_games:
@@ -890,9 +976,11 @@ class LiveSession(QObject):
             outcome = board.outcome()
             if outcome is not None:
                 self.store.finish_game(gid, outcome.result(), outcome.termination.name.replace("_", " ").title())
+                self._over_id = gid  # the last move may still be taken back
                 self._write_text(gid)
             else:
-                if self.settings.snapshot_mode == "ends" and self.last_img is not None:
+                if self.settings.snapshot_mode == "ends" and self.last_img is not None \
+                        and self.current_ply() == g.ply_count:  # not while an earlier position is on screen
                     self.game_id = gid
                     self._maybe_snapshot(self.last_img, g.ply_count, final=True)
                     self.game_id = None

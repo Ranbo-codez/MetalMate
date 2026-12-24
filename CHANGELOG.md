@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+- **Arrows keep up with quick replies.** If your opponent moved while the engine was still thinking about the
+  position before, MetalMate waited for it to finish first, so arrows took up to twice as long. It now stops
+  the old search as soon as the board changes. The same goes for switching engines and quitting.
+- **Takebacks work.** Taking moves back could leave MetalMate thinking the wrong side was to move, start a new
+  game record, or record moves that were never played (a knight taken back looked like a knight moving home).
+  It now steps back to the exact earlier position, and when you play something else, that replaces the moves
+  you took back in the game's record.
+- **Looking back through a game doesn't disturb its record.** Stepping back to an earlier position and forward
+  again used to split the game into several records.
+- **Saved game files are safe.** If the game library was ever reset, new games got the same numbers as old ones
+  and replaced the old games' text files. MetalMate now only touches the file that belongs to the same game.
+- **Test my setup cleans up after itself.** It left a text file of its practice game behind.
+
 ## 1.4.3 (2026-11-04)
 
 Found by playing real games against chess.com's bots with MetalMate watching.

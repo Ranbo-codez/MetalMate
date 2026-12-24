@@ -207,6 +207,20 @@ class GameStore:
                         (ply, time.time(), game_id))
         self.db.commit()
 
+    def replace_from(self, game_id: int, ply: int) -> None:
+        """The moves from `ply` on were taken back and a different one was played: drop them, with their
+        evaluations and screenshots. A result that came with them goes too, unless the user set it."""
+        for r in self.db.execute("SELECT path FROM snapshots WHERE game_id = ? AND ply >= ?", (game_id, ply)):
+            Path(r["path"]).unlink(missing_ok=True)
+        for table in ("snapshots", "evals", "moves"):
+            self.db.execute(f"DELETE FROM {table} WHERE game_id = ? AND ply >= ?", (game_id, ply))
+        # An engine chosen during those moves is still the one in use.
+        self.db.execute("UPDATE events SET ply = ? WHERE game_id = ? AND ply >= ?", (ply - 1, game_id, ply))
+        self.db.execute("UPDATE games SET ply_count = ? WHERE id = ?", (ply - 1, game_id))
+        self.db.execute("UPDATE games SET result = '*', termination = '' WHERE id = ? AND termination != 'Set by you'",
+                        (game_id,))
+        self.db.commit()
+
     def start_segment(self, game_id: int, start_ply: int, start_fen: str, reason: str = "gap") -> int:
         row = self.db.execute("SELECT COALESCE(MAX(segment), -1) FROM segments WHERE game_id = ?", (game_id,)).fetchone()
         seg = int(row[0]) + 1
@@ -526,10 +540,13 @@ class GameStore:
             parts.append(str(game))
         return "\n\n".join(parts)
 
+    @staticmethod
+    def _text_stamp(g: GameRow) -> str:
+        return time.strftime("%Y-%m-%d %H.%M", time.localtime(g.started_at))
+
     def text_path(self, g: GameRow, folder: Path, ext: str) -> Path:
-        stamp = time.strftime("%Y-%m-%d %H.%M", time.localtime(g.started_at))
         source = "".join(c for c in (g.opponent or g.source or "game") if c.isalnum() or c in " -_")[:40].strip()
-        return folder / f"{stamp} {source} #{g.id}.{ext}"
+        return folder / f"{self._text_stamp(g)} {source} #{g.id}.{ext}"
 
     def write_text(self, game_id: int, folder: Path, ext: str) -> Path | None:
         """Write (or rewrite) the game as a plain-text PGN file."""
@@ -537,8 +554,11 @@ class GameStore:
         if g is None:
             return None
         folder.mkdir(parents=True, exist_ok=True)
-        for old in folder.glob(f"* #{g.id}.{ext}"):  # the opponent's name may have changed the file name
-            old.unlink(missing_ok=True)
         path = self.text_path(g, folder, ext)
         path.write_text(self.pgn(game_id) + "\n")
+        # The opponent's name may have changed the file name. The number alone doesn't make a file this
+        # game's: a library that was reset counts from 1 again, next to the files of earlier games.
+        for old in folder.glob(f"{self._text_stamp(g)} * #{g.id}.{ext}"):
+            if old.name != path.name:
+                old.unlink(missing_ok=True)
         return path

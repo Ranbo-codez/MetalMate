@@ -1,17 +1,23 @@
 """The active engine, in a background thread. Only the newest request matters: if positions
-arrive faster than the engine can think, stale ones are skipped. Switching profile (even to a
+arrive faster than the engine can think, stale ones are skipped or cut short. Switching profile (even to a
 different engine) just changes the config; the next request starts the right engine and is
 given the whole game so far."""
 from __future__ import annotations
 
 import os
 import threading
+import time
 from dataclasses import dataclass
 
 from metalmate import mmchess as chess
 from PySide6.QtCore import QObject, Signal
 
 from .engines import EngineConfig
+
+# A search that's cut short still gives the game review its evaluation, unless it had less than this
+# (seconds). Measured with Stockfish: from here on it's close enough to a full think not to change a
+# move's mark; below it, now and then it isn't.
+MIN_LOOK = 0.1
 
 
 @dataclass
@@ -77,13 +83,24 @@ class EngineWorker(QObject):
         with self._cv:
             self._request = (token, board.copy(), think_time, multipv)
             self._cv.notify()
+        self._interrupt()
 
     def shutdown(self) -> None:
         with self._cv:
             self._alive = False
             self._cv.notify()
+        self._interrupt()
         self._thread.join(timeout=3)
         self._close()
+
+    def _outdated(self) -> bool:
+        """Whether what the engine is working on no longer matters."""
+        return self._request is not None or not self._alive
+
+    def _interrupt(self) -> None:
+        engine = self._engine
+        if engine is not None:
+            engine.wake()
 
     def _run(self) -> None:
         opened_with = None
@@ -103,7 +120,13 @@ class EngineWorker(QObject):
                     self._close()
                     self._engine = self._open(config)
                     opened_with = config
-                infos = self._engine.analyse(board, chess.engine.Limit(time=think_time), multipv=multipv)
+                    if self._outdated():  # the board changed while the engine was starting
+                        continue
+                began = time.monotonic()
+                infos = self._engine.analyse(board, chess.engine.Limit(time=think_time), multipv=multipv,
+                                             stop=self._outdated)
+                if self._outdated() and time.monotonic() - began < min(MIN_LOOK, think_time):
+                    continue
                 lines = [Line(i["pv"], i["score"], i.get("depth", 0)) for i in infos if i.get("pv") and "score" in i]
                 self.finished.emit(Analysis(token, board, lines, self._name, config.label))
             except Exception as exc:  # engine missing, blocked, crashed...

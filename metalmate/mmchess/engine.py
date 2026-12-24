@@ -1,7 +1,8 @@
 """Talking to chess engines over UCI: start one, set its options, ask it to analyse or play.
 
 `SimpleEngine` is synchronous and owned by one thread at a time (MetalMate gives each engine its
-own worker thread). A background reader thread collects the engine's output lines."""
+own worker thread). A background reader thread collects the engine's output lines. Only `wake()`
+may be called from another thread."""
 from __future__ import annotations
 
 import dataclasses
@@ -9,7 +10,7 @@ import queue
 import subprocess
 import threading
 import time
-from typing import Any, Optional, Union
+from typing import Any, Callable, Optional, Union
 
 from .core import BLACK, WHITE, Board, Color, Move
 
@@ -300,13 +301,24 @@ class SimpleEngine:
             go.append("infinite")
         self._send(" ".join(go))
 
-    def _search(self, board: Board, limit: Limit, multipv: int) -> tuple[list[dict], Optional[str], Optional[str]]:
+    def wake(self) -> None:
+        """Make a running analysis ask its `stop` again now, not at the engine's next line of output.
+        Safe from any thread, and harmless when nothing is running (blank lines are ignored)."""
+        self._lines.put("")
+
+    def _search(self, board: Board, limit: Limit, multipv: int,
+                stop: Optional[Callable[[], bool]] = None) -> tuple[list[dict], Optional[str], Optional[str]]:
         self._set_multipv(multipv)
         self._go(board, limit)
         expected = limit.time if limit.time is not None else None
         deadline = None if expected is None else time.monotonic() + expected + 30.0
         lines: dict[int, dict] = {}
+        stopping = False
         while True:
+            if stop is not None and not stopping and stop():
+                # The engine still answers with a bestmove; one that ignores "stop" just takes its full time.
+                self._send("stop")
+                stopping = True
             line = self._next_line(deadline)
             if line.startswith("info"):
                 info = parse_info(line, board)
@@ -319,9 +331,11 @@ class SimpleEngine:
                 ponder = parts[3] if len(parts) > 3 and parts[2] == "ponder" else None
                 return [lines[k] for k in sorted(lines)], best, ponder
 
-    def analyse(self, board: Board, limit: Limit, *, multipv: Optional[int] = None, **_ignored):
-        """The engine's final view of the position: one info dict, or a list of them with `multipv`."""
-        infos, _, _ = self._search(board, limit, max(1, multipv or 1))
+    def analyse(self, board: Board, limit: Limit, *, multipv: Optional[int] = None,
+                stop: Optional[Callable[[], bool]] = None, **_ignored):
+        """The engine's final view of the position: one info dict, or a list of them with `multipv`.
+        Once `stop()` is true (see `wake`), the search ends early with what it has found so far."""
+        infos, _, _ = self._search(board, limit, max(1, multipv or 1), stop)
         if multipv is None:
             return infos[0] if infos else {}
         return infos[:multipv]

@@ -1,10 +1,15 @@
 """Minimal stand-in UCI engine for tests: answers instantly with plausible lines.
 Prefers captures and checks, so its arrows look sensible enough to eyeball.
 
-    python fake_uci.py [--name NAME] [--prefer-last]
+    python fake_uci.py [--name NAME] [--prefer-last] [--slow] [--deaf]
 
---prefer-last reverses its move preference, so two fakes disagree (to test engine switching)."""
+--prefer-last reverses its move preference, so two fakes disagree (to test engine switching).
+--slow thinks for the whole "movetime", like a real engine, unless it's told to stop.
+--deaf (with --slow) ignores "stop"."""
+import queue
 import sys
+import threading
+import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -12,12 +17,37 @@ from metalmate import mmchess as chess
 
 NAME = sys.argv[sys.argv.index("--name") + 1] if "--name" in sys.argv else "FakeFish"
 REVERSE = "--prefer-last" in sys.argv
+SLOW = "--slow" in sys.argv
+DEAF = "--deaf" in sys.argv
+
+
+def think(commands: queue.Queue, seconds: float) -> list[str]:
+    """Wait like a searching engine. Returns commands that came in meanwhile, to handle afterwards."""
+    later, end = [], time.monotonic() + seconds
+    while (left := end - time.monotonic()) > 0:
+        try:
+            raw = commands.get(timeout=left)
+        except queue.Empty:
+            break
+        if raw is None or (raw.strip() == "stop" and not DEAF):
+            return later + ([raw] if raw is None else [])
+        later.append(raw)
+    return later
 
 
 def main() -> None:
     board = chess.Board()
     multipv = 1
-    for raw in sys.stdin:
+    commands: queue.Queue = queue.Queue()
+
+    def read() -> None:
+        for line in sys.stdin:
+            commands.put(line)
+        commands.put(None)
+
+    threading.Thread(target=read, daemon=True).start()
+    waiting: list = []
+    while (raw := waiting.pop(0) if waiting else commands.get()) is not None:
         cmd = raw.strip().split()
         if not cmd:
             continue
@@ -43,6 +73,8 @@ def main() -> None:
                            reverse=REVERSE)
             for i, m in enumerate(moves[:multipv]):
                 print(f"info depth 12 multipv {i + 1} score cp {40 - 15 * i} pv {m.uci()}", flush=True)
+            if SLOW and "movetime" in cmd:
+                waiting += think(commands, int(cmd[cmd.index("movetime") + 1]) / 1000)
             print(f"bestmove {moves[0].uci()}" if moves else "bestmove (none)", flush=True)
         elif cmd[0] == "quit":
             break

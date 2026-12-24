@@ -2,7 +2,7 @@
 
 Opens the practice board, finds it as a window, detects and calibrates the board, watches a few
 moves (following its own guides against a weak bot), then puts everything back the way it was
-and reports what worked. Nothing is left in your game library."""
+and reports what worked. Nothing is left in your game library or your folder of text files."""
 from __future__ import annotations
 
 import time
@@ -135,7 +135,7 @@ class SelfTest(QObject):
             self._check("Record the game", ok, f"{recorded[0].ply_count} moves" if ok else "")
         for g in recorded + new_games:  # ...and removes it again
             if self.s.store.game(g.id):
-                self.s.store.delete_game(g.id)
+                self.s.store.delete_game(g.id, self.s.settings.text_dir)
         self.s.library_changed.emit()
         if self._prev_source is not None:
             self.s.set_source(self._prev_source)

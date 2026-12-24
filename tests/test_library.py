@@ -15,7 +15,7 @@ from metalmate import mmchess as chess
 import numpy as np
 from PIL import Image
 
-from metalmate import openings, review, stats
+from metalmate import config, openings, review, stats
 from metalmate.storage import GameStore, opponent_from_title, outcome
 
 
@@ -174,6 +174,41 @@ class StoreTest(unittest.TestCase):
         path = self.store.write_text(gid, folder, "txt")
         self.assertEqual([p.name for p in folder.iterdir()], [path.name])
         self.assertIn("Nova", path.name)
+
+    def test_a_reset_library_leaves_the_old_text_files_alone(self):
+        """A fresh library numbers its games from 1 again. Files of earlier games with the same numbers
+        aren't its own: writing, renaming and deleting its games must not touch them."""
+        folder = Path(self.tmp.name) / "games"
+        old = {}
+        for sans in ("e4 e5 Nf3", "d4 d5 c4"):
+            gid = self.record(sans.split())
+            self.store.db.execute("UPDATE games SET started_at = started_at - 86400 * 30 WHERE id = ?", (gid,))
+            for ext in ("txt", "pgn"):
+                path = self.store.write_text(gid, folder, ext)
+                old[path] = path.read_text()
+        fresh = GameStore(Path(self.tmp.name) / "fresh.sqlite3", Path(self.tmp.name) / "fresh-shots")
+        self.addCleanup(fresh.close)
+        for number in (1, 2):
+            gid = fresh.create_game("Safari", "white", chess.STARTING_FEN, False)
+            self.assertEqual(gid, number)
+            b = chess.Board()
+            move = b.push_san("c4")
+            fresh.add_move(gid, 1, move, "c4", b.fen())
+            for ext in ("txt", "pgn"):
+                fresh.write_text(gid, folder, ext)
+            fresh.set_opponent(gid, "Nova")
+            for ext in ("txt", "pgn"):
+                fresh.write_text(gid, folder, ext)
+        self.assertEqual({p: p.read_text() for p in old if p.exists()}, old)
+        self.assertEqual(len(list(folder.iterdir())), 8, "one file per game and format")
+        fresh.delete_games([1, 2], folder)
+        self.assertEqual(set(folder.iterdir()), set(old))
+
+    def test_a_separate_data_folder_keeps_its_text_files_to_itself(self):
+        """Tests run with a data folder of their own; nothing they record may reach your documents."""
+        self.assertTrue(config.DEFAULT_TEXT_DIR.is_relative_to(config.DATA_DIR))
+        self.assertTrue(config.LEGACY_TEXT_DIR.is_relative_to(config.DATA_DIR))
+        self.assertTrue(config.Settings().text_dir.is_relative_to(config.DATA_DIR))
 
     def test_opponent_from_title(self):
         self.assertEqual(opponent_from_title("Nova - Play Chess Online Against the AI - Chess.com"), "Nova")
