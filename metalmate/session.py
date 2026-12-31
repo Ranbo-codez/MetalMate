@@ -8,7 +8,7 @@ when the starting position is seen steadily after moves have been played."""
 from __future__ import annotations
 
 import os
-
+import re
 import time
 from dataclasses import asdict, dataclass, fields
 from pathlib import Path
@@ -98,6 +98,16 @@ class Source:
             return None
 
 
+# Page titles of live games against people: chess.com's play page, and Lichess games whose opponent
+# isn't its computer. MetalMate is for bots, practice and analysis, so it stays off there.
+_LIVE_GAME = re.compile(r"2 Player Chess - Chess\.com|"
+                        r"^(Your turn|Waiting for opponent) - Play (?!Stockfish level).*lichess\.org")
+
+
+def live_game_page(title: str) -> bool:
+    return bool(_LIVE_GAME.search(title or ""))
+
+
 def color_name(color: chess.Color) -> str:
     return "White" if color == chess.WHITE else "Black"
 
@@ -163,6 +173,7 @@ class LiveSession(QObject):
         self._covered = False
         self._last_detect = 0.0
         self._last_relearn = 0.0                   # when a known-but-unreadable board was last re-learned
+        self._last_pick = 0.0                      # when the saved boards were last tried on this one
         self._trace_frames = 0
         self._steady_thumb, self._steady_t = None, 0.0  # last look, to learn boards only when they're still
         self._board_lost = False    # the marked area stopped looking like a board: find it again
@@ -335,7 +346,6 @@ class LiveSession(QObject):
     def set_source(self, source: Source) -> None:
         if self.source is not None and not self.source.same_place(source):
             self._finish_record()
-        old_profile = self.profile_id
         self.source = source
         if source.profile_id is None:
             # Reuse the calibration last used with this window/app, if any.
@@ -344,8 +354,6 @@ class LiveSession(QObject):
                 if prev and prev.same_place(source) and self.profiles.get(prev.profile_id):
                     source.profile_id = prev.profile_id
                     break
-            else:
-                source.profile_id = old_profile if self.profiles.get(old_profile) else None
         self._save_source()
         self.board_rect = QRect()
         self.source_changed.emit()
@@ -388,6 +396,9 @@ class LiveSession(QObject):
             s.window_id, s.pid = info.id, info.pid
             self._save_source()
         self.window_title = info.title
+        if live_game_page(info.title):
+            return None, ("This page is for live games against people, so MetalMate is paused here. "
+                          "It works in bot games, practice and analysis.")
         if not info.onscreen:
             return None, (f"Waiting for {s.app}: switch to the desktop it's on (full-screen apps count). "
                           "The guides will appear there.")
@@ -651,7 +662,9 @@ class LiveSession(QObject):
         self.last_img = img
         profile = self.profile
         if profile is None:
-            if self._steady(img):
+            if self._try_saved_boards(img):
+                self._recheck_soon()
+            elif self._steady(img):
                 self._learn_board(img, quiet=True)
             else:
                 self._recheck_soon()
@@ -659,9 +672,16 @@ class LiveSession(QObject):
         rec = recognize(img, profile)
         self.last_rec = rec
 
+        # All 32 pieces at home but read as something else: that's the starting position seen with the
+        # wrong piece shapes (another site's, say).
+        if rec.starting_squares() and rec.start_orientation() is None and self._relearn_if_start(img):
+            return
         # No legal-looking board in view: another tab, a popup, a page loading. Pause, don't end.
         if plausibility(rec) is None:
             if self._relearn_if_start(img):
+                return
+            if self._try_saved_boards(img):
+                self._recheck_soon()
                 return
             self._check_still_lined_up(img)
             self._mark_unsure()
@@ -1199,6 +1219,18 @@ class LiveSession(QObject):
         self._steady_thumb, self._steady_t = thumb, now
         return prev is not None and float(np.abs(thumb - prev).mean()) < 3.0
 
+    def _try_saved_boards(self, img) -> bool:
+        """Switch to a saved board that clearly fits what's on screen, if there is one (at most every 2 s)."""
+        if time.monotonic() - self._last_pick < 2.0:
+            return False
+        self._last_pick = time.monotonic()
+        picked = self.profiles.pick_best(img)
+        if picked is None or picked[0] == self.profile_id:
+            return False
+        self.log.info("this board matches the saved “%s”: using it", self.profiles.get(picked[0]).name)
+        self.set_profile(picked[0])
+        return True
+
     def _relearn_if_start(self, img) -> bool:
         """A board we have a profile for, but can't read, that shows the starting position: its look
         changed, or the profile was learned from a bad screenshot. Learn it again (at most every 3 s)."""
@@ -1248,8 +1280,10 @@ class LiveSession(QObject):
                 self.set_status(message, "error")
             return False, message
         self.last_calibration = (None, img)
-        existing = self.profile_id if self.profiles.get(self.profile_id) else None
-        meta = self.profiles.save(profile, f"{self.source.name} board", img, profile_id=existing)
+        # Update this window's own board, never one learned from another app.
+        name = f"{self.source.name} board"
+        existing = self.profiles.named(name)
+        meta = self.profiles.save(profile, name, img, profile_id=existing.id if existing else None)
         self.set_profile(meta.id)
         self.last_img = img
         self._finish_record()

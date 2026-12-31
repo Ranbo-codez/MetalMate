@@ -21,6 +21,8 @@ from typing import Callable
 
 from metalmate import mmchess as chess
 
+from .profiles import possible_material
+
 
 CONFIRM_S = 0.15  # a new position must be seen in two screenshots at least this far apart
 SETTLE_S = 1.0    # ...and one that legal moves can't explain must stay this long before we jump to it
@@ -345,7 +347,7 @@ class GameTracker:
 
     def _guess_board(self, placement: str, fallback_turn: chess.Color) -> chess.Board | None:
         board = placement_board(placement)
-        if board is None:
+        if board is None or not possible_material(c for c in placement if c.isalpha()):
             return None
         old = self.board
         # Whoever has pieces on new squares just moved, so the other side is to move.

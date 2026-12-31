@@ -25,6 +25,20 @@ class ProfileMeta:
         return time.strftime("%d %b %Y", time.localtime(self.created))
 
 
+GOOD_MATCH = 1.0  # plausibility of a profile that fits the board: about 3; one for another piece set: under 0.5
+
+
+def possible_material(pieces) -> bool:
+    """Whether these pieces ("P", "n"...) can occur in a game: every extra queen, rook, bishop or knight
+    is a promoted pawn. Engines refuse anything else (Stockfish quits)."""
+    pieces = list(pieces)
+    for pawn, start in (("P", {"N": 2, "B": 2, "R": 2, "Q": 1}), ("p", {"n": 2, "b": 2, "r": 2, "q": 1})):
+        promoted = sum(max(0, pieces.count(p) - n) for p, n in start.items())
+        if pieces.count(pawn) + promoted > 8:
+            return False
+    return True
+
+
 def plausibility(rec: Recognition) -> float | None:
     """How believable a recognition is as a real chess position (None = impossible).
     Works for either orientation."""
@@ -35,7 +49,7 @@ def plausibility(rec: Recognition) -> float | None:
         return None
     if sum(s.isupper() for s in flat) > 16 or sum(s.islower() for s in flat) > 16:
         return None
-    if any(s in "Pp" for s in rec.grid[0] + rec.grid[7]):
+    if any(s in "Pp" for s in rec.grid[0] + rec.grid[7]) or not possible_material(flat):
         return None
     occupied = rec.margin[np.array([[s != "." for s in row] for row in rec.grid])]
     return float(np.mean(np.log(np.clip(occupied, 1.0, 50.0)))) if occupied.size else 0.0
@@ -108,8 +122,11 @@ class ProfileStore:
             (self.root / f"{profile_id}.{ext}").unlink(missing_ok=True)
         self._write_index()
 
+    def named(self, name: str) -> ProfileMeta | None:
+        return next((m for m in self.list() if m.name == name), None)
+
     def pick_best(self, img: np.ndarray) -> tuple[str, Recognition] | None:
-        """The profile that reads this screenshot as the most believable position."""
+        """The profile that reads this screenshot as the most believable position, if any really fits."""
         best = None
         for meta in self.list():
             profile = self.load(meta.id)
@@ -117,6 +134,6 @@ class ProfileStore:
                 continue
             rec = recognize(img, profile)
             score = plausibility(rec)
-            if score is not None and (best is None or score > best[0]):
+            if score is not None and score >= GOOD_MATCH and (best is None or score > best[0]):
                 best = (score, meta.id, rec)
         return (best[1], best[2]) if best else None

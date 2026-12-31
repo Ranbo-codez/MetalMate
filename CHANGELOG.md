@@ -1,7 +1,16 @@
 # Changelog
 
-## Unreleased
+## 1.4.4 (unreleased)
 
+- **Each site keeps its own piece shapes.** Choosing a new window carried over the last board's pieces, so
+  chess.com could be read with the practice board's (knights came out as rooks). MetalMate now starts from the
+  saved board that really fits, or learns the new one, and never overwrites another app's board.
+- **The engine no longer quits on a misread board.** Impossible positions (four black rooks with all eight pawns)
+  aren't sent to it any more.
+- **Arrows stay while you hold a piece.** The dots and rings sites draw on squares you can move to are ignored;
+  a ring around a piece used to make the board unreadable.
+- **Off for live games against people.** MetalMate pauses on chess.com's 2-player page and in Lichess games
+  against people.
 - **Arrows keep up with quick replies.** If your opponent moved while the engine was still thinking about the
   position before, MetalMate waited for it to finish first, so arrows took up to twice as long. It now stops
   the old search as soon as the board changes. The same goes for switching engines and quitting.

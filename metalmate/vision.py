@@ -22,6 +22,8 @@ CORNER = 0.18        # corner zones are ignored: coordinate labels live there
 FRAME = 3            # outer frame (px) ignored: bleed from neighbouring squares if the crop is off
 RING = (1, 6)        # band (px from the edge) used to estimate the square's background colour
 BG_TOL = 30.0        # RGB distance below which a pixel counts as background
+HINT_SHADE = 0.86    # sites mark where a held piece can go by darkening the square this much (dots, rings)
+HINT_TOL = 14.0      # RGB distance below which a pixel counts as such a mark
 LUM_WEIGHT = 1.5     # brightness vs. silhouette weight in the descriptor
 PROFILE_VERSION = 1
 MAX_GRID_OFFSET = 0.06  # a crop whose grid lines are off by more than this (in squares) isn't lined up
@@ -144,6 +146,9 @@ def _silhouettes(squares: np.ndarray) -> np.ndarray:
         spread = np.nan_to_num(np.nanmedian(near, axis=1))
     tol = np.clip(spread * 3, BG_TOL, 45.0)
     similar = diff < tol[:, None, None]
+    # The dots and rings shown while you hold a piece are part of the square, not a piece: a ring
+    # around a piece would otherwise turn it into a solid disc.
+    similar |= np.linalg.norm(squares - HINT_SHADE * bg[:, None, None, :], axis=-1) < HINT_TOL
 
     reach = similar & EDGE_MASK
     for _ in range(CELL * 3):
@@ -229,6 +234,10 @@ class Recognition:
                 if sym != ".":
                     board.set_piece_at(image_to_square(r, c, white_bottom), chess.Piece.from_symbol(sym))
         return board.board_fen()
+
+    def starting_squares(self) -> bool:
+        """Whether exactly the 32 home squares are occupied, whatever the pieces were read as."""
+        return all((s != ".") == (r in (0, 1, 6, 7)) for r, row in enumerate(self.grid) for s in row)
 
     def start_orientation(self) -> bool | None:
         """If the screen shows the initial position, whether White is at the bottom."""
