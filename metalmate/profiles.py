@@ -25,6 +25,7 @@ class ProfileMeta:
         return time.strftime("%d %b %Y", time.localtime(self.created))
 
 
+POOR_MATCH = 0.7  # below this the pieces are being read with the wrong shapes, however legal the result looks
 GOOD_MATCH = 1.0  # plausibility of a profile that fits the board: about 3; one for another piece set: under 0.5
 
 

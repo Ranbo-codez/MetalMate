@@ -9,6 +9,14 @@
   aren't sent to it any more.
 - **Arrows stay while you hold a piece.** The dots and rings sites draw on squares you can move to are ignored;
   a ring around a piece used to make the board unreadable.
+- **Switching desktops doesn't lose the board.** While a window slides in, or shrinks to a Mission Control
+  thumbnail, its picture is stretched; MetalMate waits until it's still, then reads it at once. It also no
+  longer goes blind for up to 6 seconds while it searches for a board again.
+- **Learns new boards when you play Black.** The bot moves first then, so the starting position is gone before
+  you see it. A board can now be learned up to two moves into the game.
+- **Themed boards work**, such as chess.com's special bot boards with framed or textured squares.
+- **Only boards are kept for diagnosis.** Pictures saved when a board can't be read no longer include pages
+  without a chessboard on them.
 - **Off for live games against people.** MetalMate pauses on chess.com's 2-player page and in Lichess games
   against people.
 - **Arrows keep up with quick replies.** If your opponent moved while the engine was still thinking about the

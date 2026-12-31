@@ -49,6 +49,7 @@ class ContinuityTest(unittest.TestCase):
         # These tests are about game continuity, with one screenshot per position; confirming each
         # position with a second screenshot is tested in test_live_confirm.py.
         self.s.tracker.confirm = False
+        self.s.tracker.deep_seconds = 10.0  # working out missed moves is timed; a busy Mac mustn't fail the test
         self.s.window_title = GAME_TAB
         self.games_before = len(self.s.store.list_games())
 

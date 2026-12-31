@@ -392,7 +392,7 @@ class MainWindow(QMainWindow):
 
     def _app_state(self, state) -> None:
         if state == Qt.ApplicationState.ApplicationActive and not self.isVisible() and self._practice_hidden() \
-                and not self._pickers:
+                and not self._pickers and not os.environ.get("METALMATE_TEST_HIDDEN"):
             self.show()
 
     def _practice_hidden(self) -> bool:

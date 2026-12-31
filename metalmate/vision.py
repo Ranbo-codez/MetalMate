@@ -9,6 +9,7 @@ highlighted square, and a profile keeps working if the board is resized.
 """
 from __future__ import annotations
 
+import functools
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -21,6 +22,7 @@ POOL = 2             # descriptors are average-pooled by this factor (tolerates 
 CORNER = 0.18        # corner zones are ignored: coordinate labels live there
 FRAME = 3            # outer frame (px) ignored: bleed from neighbouring squares if the crop is off
 RING = (1, 6)        # band (px from the edge) used to estimate the square's background colour
+INNER = (8, 12)      # band (px from the edge) just inside any frame drawn around a square
 BG_TOL = 30.0        # RGB distance below which a pixel counts as background
 HINT_SHADE = 0.86    # sites mark where a held piece can go by darkening the square this much (dots, rings)
 HINT_TOL = 14.0      # RGB distance below which a pixel counts as such a mark
@@ -132,6 +134,18 @@ def highlighted_squares(img: np.ndarray, white_bottom: bool) -> set[chess.Square
     return out
 
 
+def _inner_backgrounds(squares: np.ndarray) -> np.ndarray:
+    """The colour just inside each square's edge, read from all squares of that colour together. The
+    same as the background on plain boards; themed ones frame their squares in another shade."""
+    d = np.minimum(np.arange(CELL), np.arange(CELL)[::-1])
+    band = np.minimum.outer(d, d)
+    med = np.median(squares[:, (band >= INNER[0]) & (band < INNER[1])], axis=1)      # (64, 3)
+    out = np.empty((64, 3), np.float32)
+    for parity in (False, True):
+        out[_PARITY == parity] = np.median(med[_PARITY == parity], axis=0)
+    return out
+
+
 def _silhouettes(squares: np.ndarray) -> np.ndarray:
     """Boolean piece masks: everything not flood-reachable from the square's edge through
     background-coloured pixels. Filling from the edge (rather than thresholding) keeps the
@@ -146,6 +160,7 @@ def _silhouettes(squares: np.ndarray) -> np.ndarray:
         spread = np.nan_to_num(np.nanmedian(near, axis=1))
     tol = np.clip(spread * 3, BG_TOL, 45.0)
     similar = diff < tol[:, None, None]
+    similar |= np.linalg.norm(squares - _inner_backgrounds(squares)[:, None, None, :], axis=-1) < BG_TOL
     # The dots and rings shown while you hold a piece are part of the square, not a piece: a ring
     # around a piece would otherwise turn it into a solid disc.
     similar |= np.linalg.norm(squares - HINT_SHADE * bg[:, None, None, :], axis=-1) < HINT_TOL
@@ -261,14 +276,42 @@ def grid_misalignment(img: np.ndarray) -> float | None:
     return max(abs(x) / (w / 8), abs(y) / (h / 8), abs(gw - w) / (w / 8), abs(gh - h) / (h / 8))
 
 
+@functools.lru_cache(maxsize=1)
+def _opening_positions() -> dict[bytes, chess.Board]:
+    """The starting position and everything one or two moves can make of it, by which squares are
+    occupied (White at the bottom, row by row from the top). All 32 pieces are still there, and the
+    occupied squares alone tell which position it is."""
+    out: dict[bytes, chess.Board] = {}
+
+    def add(board: chess.Board, plies: int) -> None:
+        key = np.array([board.piece_at(image_to_square(r, c, True)) is not None for r in range(8) for c in range(8)])
+        out.setdefault(key.tobytes(), board.copy())
+        if plies:
+            for move in list(board.legal_moves):
+                board.push(move)
+                add(board, plies - 1)
+                board.pop()
+
+    add(chess.Board(), 2)
+    return out
+
+
 def calibrate(img: np.ndarray) -> tuple[BoardProfile, bool]:
-    """Build a profile from a screenshot of the board in the starting position.
+    """Build a profile from a screenshot of the board in the starting position, or one or two moves
+    into the game (playing Black, you may never see the starting position).
     Returns the profile and whether White is at the bottom of the screen."""
     f = extract(img)
     fill = f.fill.reshape(8, 8)
-    empty_max = float(fill[2:6].max())
-    occupied_min = float(fill[[0, 1, 6, 7]].min())
-    if occupied_min < 0.04 or occupied_min < empty_max * 1.5:
+    ranked = np.argsort(-f.fill)
+    occupied = np.zeros(64, bool)
+    occupied[ranked[:32]] = True
+    empty_max, occupied_min = float(f.fill[~occupied].max()), float(f.fill[occupied].min())
+    # Only a few pieces have left the outer two rows, so those still tell which side is which.
+    lum = np.where(occupied, f.lum, np.nan).reshape(8, 8)
+    with np.errstate(all="ignore"):
+        white_bottom = bool(np.nanmean(lum[6:8]) > np.nanmean(lum[0:2]))
+    position = _opening_positions().get((occupied if white_bottom else occupied[::-1]).tobytes())
+    if position is None or occupied_min < 0.04 or occupied_min < empty_max * 1.5:
         raise CalibrationError(
             "That doesn't look like the starting position. Make sure the selection covers "
             "exactly the 8x8 squares and every piece is on its starting square, then try again.\n\n"
@@ -282,13 +325,8 @@ def calibrate(img: np.ndarray) -> tuple[BoardProfile, bool]:
             "squares, then try again."
         )
 
-    lum = f.lum.reshape(8, 8)
-    white_bottom = bool(lum[6:8].mean() > lum[0:2].mean())
-
-    start = chess.Board()
-    rows = (0, 1, 6, 7)
-    idx = [r * 8 + c for r in rows for c in range(8)]
-    labels = [start.piece_at(image_to_square(r, c, white_bottom)).symbol() for r in rows for c in range(8)]
+    idx = [int(i) for i in np.flatnonzero(occupied)]
+    labels = [position.piece_at(image_to_square(i // 8, i % 8, white_bottom)).symbol() for i in idx]
     threshold = empty_max + 0.35 * (occupied_min - empty_max)
     return BoardProfile(f.desc[idx].copy(), labels, threshold), white_bottom
 
@@ -364,6 +402,18 @@ def _checker_contrast(crop: np.ndarray) -> float:
               + np.median(np.linalg.norm(b - np.median(b, 0), axis=1)))
     gap = np.linalg.norm(np.median(a, 0) - np.median(b, 0))
     return float(gap / (gap + spread + 1e-6))
+
+
+def shows_board(img: np.ndarray) -> bool:
+    """Whether a crop shows a chessboard's grid of alternating squares, readable or not."""
+    if min(img.shape[:2]) < 64:
+        return False
+    found = refine_grid(img, 0, 0, img.shape[1], img.shape[0])
+    if found is None:
+        return False
+    x, y, w, h = (int(round(v)) for v in found)
+    crop = img[max(0, y):y + h, max(0, x):x + w]
+    return min(crop.shape[:2]) >= 64 and _checker_contrast(crop) > 0.6
 
 
 def find_board(img: np.ndarray, min_board_px: int = 160) -> tuple[float, float, float, float] | None:

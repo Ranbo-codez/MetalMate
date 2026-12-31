@@ -28,18 +28,20 @@ from .engines import EngineRegistry
 from .log import get_logger
 from .overlay import Arrow, screen_scale_for
 from .overlay_host import OverlayClient
-from .profiles import ProfileStore, plausibility
+from .profiles import POOR_MATCH, ProfileStore, plausibility
 from .speech import Speaker, hint_words, move_words
 from .storage import GameStore, opponent_from_title
 from .tracker import GameTracker, is_continuation
 from .vision import (BLANK, MAX_GRID_OFFSET, CalibrationError, GridError, calibrate, explain_calibration_failure,
-                     find_board, grid_misalignment, highlighted_squares, recognize)
+                     find_board, grid_misalignment, highlighted_squares, recognize, refine_grid, shows_board)
 
 TRACE = bool(os.environ.get("METALMATE_TRACE"))  # diagnostic log of every frame and guide update
 
 HIDE_DELAY_MS = 80
 RECHECK_MS = 180        # an unexplained frame (a piece mid-move, several quick moves) is looked at again this soon
 OPPONENT_INTERVAL_S = 0.5  # while waiting for the opponent's move, look at least this often
+WINDOW_SETTLE_S = 0.4   # a window that just came into view, moved or resized is read once it's still this long
+THUMBNAIL_S = 10.0      # how long a window that only shrank is taken for a Mission Control thumbnail
 STALE_S = 1.5           # unsure of the position this long: clear the arrows rather than show outdated ones
 TAKEBACK_PLIES = 6      # moves replaced after a takeback; beyond this it's a new game that starts the same way
 AUTO_DEBUG_FRAMES = 5   # frames saved (locally) per session when the board can't be read, for diagnosis
@@ -174,6 +176,9 @@ class LiveSession(QObject):
         self._last_detect = 0.0
         self._last_relearn = 0.0                   # when a known-but-unreadable board was last re-learned
         self._last_pick = 0.0                      # when the saved boards were last tried on this one
+        self._last_nudge = 0.0                     # when the board's spot was last fine-tuned
+        self._window_seen: tuple | None = None     # the watched window: (id, x, y, w, h, on screen)...
+        self._window_since = 0.0                   # ...and since when it's been like that
         self._trace_frames = 0
         self._steady_thumb, self._steady_t = None, 0.0  # last look, to learn boards only when they're still
         self._board_lost = False    # the marked area stopped looking like a board: find it again
@@ -399,9 +404,13 @@ class LiveSession(QObject):
         if live_game_page(info.title):
             return None, ("This page is for live games against people, so MetalMate is paused here. "
                           "It works in bot games, practice and analysis.")
+        moving = self._window_moving(info)
         if not info.onscreen:
             return None, (f"Waiting for {s.app}: switch to the desktop it's on (full-screen apps count). "
                           "The guides will appear there.")
+        if moving:
+            self._recheck_soon()
+            return None, f"{s.app} is coming into view…"
         if s.rel is not None and s.win_size is None:
             s.win_size = [info.w, info.h]
         resized = s.win_size is not None and (abs(info.w - s.win_size[0]) > 2 or abs(info.h - s.win_size[1]) > 2)
@@ -409,6 +418,38 @@ class LiveSession(QObject):
             return None, f"Looking for the chessboard in {s.app}…"
         x, y, w, h = s.rel
         return QRect(round(info.x + x), round(info.y + y), round(w), round(h)), ""
+
+    def _window_moving(self, info: macos.WindowInfo) -> bool:
+        """Whether the window is still arriving: switching desktops, Mission Control, moving, resizing.
+        Its picture is stretched or half drawn then, and a board found in it would be in the wrong place."""
+        now = time.monotonic()
+        seen = (info.id, info.x, info.y, info.w, info.h, info.onscreen)
+        if seen != self._window_seen:
+            first = self._window_seen is None or self._window_seen[0] != info.id
+            self._window_seen, self._window_since = seen, 0.0 if first else now
+            self._last_pick = self._last_relearn = self._last_detect = 0.0  # a new look at it: no waiting
+        still = now - self._window_since
+        if info.w < 320 or info.h < 240:  # no chess window is this small: a Mission Control thumbnail
+            return True
+        size = self.source.win_size
+        if size and info.w < 0.9 * size[0] and abs(info.w / size[0] - info.h / size[1]) < 0.015 \
+                and still < THUMBNAIL_S:
+            return True
+        return still < WINDOW_SETTLE_S
+
+    def _fine_tune(self, img, fit: float) -> None:
+        """The board is read, but not with full certainty: line the crop up with the squares exactly."""
+        if fit > 2.5 or self.source.kind != "window" or time.monotonic() - self._last_nudge < 2.0:
+            return
+        self._last_nudge = time.monotonic()
+        h, w = img.shape[:2]
+        grid = refine_grid(img, 0, 0, w, h)
+        if grid is None:
+            return
+        x, y, gw, gh = grid
+        if 0.008 < max(abs(x), abs(y), abs(gw - w), abs(gh - h)) / (w / 8) <= MAX_GRID_OFFSET:
+            f, rel = self.source.rel[2] / w, self.source.rel
+            self.source.rel = [rel[0] + x * f, rel[1] + y * f, gw * f, gh * f]
 
     def _check_still_lined_up(self, img) -> None:
         """An unreadable board whose squares no longer line up with where we look has moved on the
@@ -435,8 +476,8 @@ class LiveSession(QObject):
         when searches keep finding it exactly where it was, i.e. it didn't move: then the pieces just
         can't be read, and searching again won't help)."""
         if time.time() - self._last_detect < self._detect_backoff:
-            # Searching is slow; in between, keep using the last known spot if there is one.
-            return self.source.rel is not None and not self._board_lost
+            # Searching is slow; in between, keep reading the last known spot if there is one.
+            return self.source.rel is not None
         self._last_detect = time.time()
         img = macos.capture_window(info.id)
         found = find_board(img) if img is not None else None
@@ -677,7 +718,9 @@ class LiveSession(QObject):
         if rec.starting_squares() and rec.start_orientation() is None and self._relearn_if_start(img):
             return
         # No legal-looking board in view: another tab, a popup, a page loading. Pause, don't end.
-        if plausibility(rec) is None:
+        # A reading that fits badly is no better: those are other piece shapes than the ones we know.
+        fit = plausibility(rec)
+        if fit is None or fit < POOR_MATCH:
             if self._relearn_if_start(img):
                 return
             if self._try_saved_boards(img):
@@ -685,7 +728,8 @@ class LiveSession(QObject):
                 return
             self._check_still_lined_up(img)
             self._mark_unsure()
-            if self._absent_frames == 2 and self._debug_saved < AUTO_DEBUG_FRAMES and \
+            # Only ever keep pictures of a board: other pages are none of our business.
+            if self._absent_frames == 2 and self._debug_saved < AUTO_DEBUG_FRAMES and shows_board(img) and \
                     (not self._game_title or self.window_title == self._game_title):
                 self._debug_saved += 1
                 try:
@@ -703,6 +747,7 @@ class LiveSession(QObject):
             if not self._game_title or self.window_title == self._game_title:
                 self._note_lost(True)  # same page but no board: it may have moved
             return
+        self._fine_tune(img, fit)
         if self.board_absent:
             self.board_absent = False
             self.log.info("board back in view")
@@ -1262,6 +1307,11 @@ class LiveSession(QObject):
             if not quiet or kind != getattr(self, "_last_learn_kind", None):
                 self.log.info("calibration failed (%s): capture %sx%s std=%.1f", kind, img.shape[1], img.shape[0],
                               float(img.std()))
+            if TRACE and kind != getattr(self, "_last_learn_kind", None) and self._trace_frames < 300:
+                self._trace_frames += 1
+                folder = DEBUG_DIR.parent / "trace-frames"
+                folder.mkdir(exist_ok=True)
+                Image.fromarray(img).save(folder / f"{time.strftime('%H%M%S')}-learn-{kind}.png")
             self._last_learn_kind = kind
             if kind in ("not_a_board", "grid"):
                 self._note_lost(True)  # it may have moved: look for it again
