@@ -10,7 +10,8 @@ from __future__ import annotations
 import os
 import re
 import time
-from dataclasses import asdict, dataclass, fields
+from collections import OrderedDict
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
 import numpy as np
@@ -20,31 +21,39 @@ from PySide6.QtCore import QObject, QRect, QTimer, Signal
 
 from . import macos, openings, review
 from .capture import ScreenGrabber
-from .config import (APP_NAME, DB_PATH, DEBUG_DIR, ENGINES_PATH, PROFILES_DIR, SNAPSHOT_DIR, Settings,
-                     find_stockfish)
+from .config import (APP_NAME, DB_PATH, DEBUG_DIR, ENGINES_PATH, NOTES, PROFILES_DIR, SNAPSHOT_DIR, Settings,
+                     find_stockfish, number)
 from .draw import short_eval
 from .engine import Analysis, EngineWorker, format_score
 from .engines import EngineRegistry
-from .log import get_logger
+from .log import get_logger, log_error
 from .overlay import Arrow, screen_scale_for
 from .overlay_host import OverlayClient
-from .profiles import POOR_MATCH, ProfileStore, plausibility
+from .profiles import POOR_MATCH, ProfileStore, mostly_sure, plausibility
 from .speech import Speaker, hint_words, move_words
 from .storage import GameStore, opponent_from_title
 from .tracker import GameTracker, is_continuation
-from .vision import (BLANK, MAX_GRID_OFFSET, CalibrationError, GridError, calibrate, explain_calibration_failure,
-                     find_board, grid_misalignment, highlighted_squares, recognize, refine_grid, shows_board)
+from .vision import (BLANK, MAX_GRID_OFFSET, CalibrationError, Features, GridError, calibrate,
+                     explain_calibration_failure, extract, find_board, grid_misalignment, highlighted_squares, is_blank,
+                     recognize, refine_grid, shows_board)
 
 TRACE = bool(os.environ.get("METALMATE_TRACE"))  # diagnostic log of every frame and guide update
 
 HIDE_DELAY_MS = 80
 RECHECK_MS = 180        # an unexplained frame (a piece mid-move, several quick moves) is looked at again this soon
-OPPONENT_INTERVAL_S = 0.5  # while waiting for the opponent's move, look at least this often
+QUICK_INTERVAL_S = 0.25  # look at least this often while waiting for the opponent's move...
+USUAL_INTERVAL_S = 0.5   # ...and all the time, unless the interval was set to more than this (the default)
+AWAY_INTERVAL_S = 1.0   # while the window is on another desktop (switching to it is noticed at once anyway)
+SEARCH_EVERY_S = 2.0    # searching a window for its board takes a moment: wait this long between searches
+TEXT_FILE_DELAY_MS = 2500  # a game's text file is written once the moves pause
+REMEMBERED = 64         # positions whose finished analysis is kept, for looking back and forth
 WINDOW_SETTLE_S = 0.4   # a window that just came into view, moved or resized is read once it's still this long
 THUMBNAIL_S = 10.0      # how long a window that only shrank is taken for a Mission Control thumbnail
+RELEARN_AFTER_S = 1.5   # a board that was readable is only learned again after being unreadable this long
 STALE_S = 1.5           # unsure of the position this long: clear the arrows rather than show outdated ones
 TAKEBACK_PLIES = 6      # moves replaced after a takeback; beyond this it's a new game that starts the same way
 AUTO_DEBUG_FRAMES = 5   # frames saved (locally) per session when the board can't be read, for diagnosis
+AUTO_DEBUG_KEPT = 20    # ...and how many of those are kept in all
 OPPONENT_COLOR = "#f87171"
 OTHER_COLORS = ["#60a5fa", "#fbbf24", "#c084fc", "#f472b6"]
 PIECE_NAMES = {chess.PAWN: "pawn", chess.KNIGHT: "knight", chess.BISHOP: "bishop",
@@ -91,19 +100,33 @@ class Source:
 
     @classmethod
     def from_dict(cls, d: dict | None) -> "Source | None":
-        if not d:
+        """A source from the settings file; None if it doesn't describe one."""
+        if not isinstance(d, dict):
             return None
-        known = {f.name for f in fields(cls)}
-        try:
-            return cls(**{k: v for k, v in d.items() if k in known})
-        except TypeError:
+
+        def numbers(value, count: int) -> list | None:
+            ok = isinstance(value, (list, tuple)) and len(value) == count
+            out = [number(v, -1e5, 1e5) for v in value] if ok else [None]
+            return None if None in out else out
+
+        kind, rel, size = d.get("kind"), numbers(d.get("rel"), 4), numbers(d.get("win_size"), 2)
+        if rel is not None and min(rel[2:]) < 16:
+            rel = None
+        if kind != "window" and (kind != "screen" or rel is None):
             return None
+        text = {k: d[k] if isinstance(d.get(k), str) else "" for k in ("app", "title", "profile_id")}
+        ids = {k: int(number(d.get(k), 0, 1 << 31) or 0) for k in ("window_id", "pid")}
+        return cls(kind, rel, text["app"], text["title"], ids["window_id"], ids["pid"], text["profile_id"] or None, size)
 
 
 # Page titles of live games against people: chess.com's play page, and Lichess games whose opponent
 # isn't its computer. MetalMate is for bots, practice and analysis, so it stays off there.
 _LIVE_GAME = re.compile(r"2 Player Chess - Chess\.com|"
                         r"^(Your turn|Waiting for opponent) - Play (?!Stockfish level).*lichess\.org")
+
+
+LIVE_GAME_TEXT = ("This page is for live games against people, so MetalMate is paused here. "
+                  "It works in bot games, practice and analysis.")
 
 
 def live_game_page(title: str) -> bool:
@@ -125,16 +148,18 @@ class LiveSession(QObject):
     engines_changed = Signal()             # installed engines / engine profiles / active profile
     engine_changed = Signal()              # engine status (running, error)
     view_changed = Signal()                # guides / hint / eval / lines / voice toggled
+    notice = Signal(str)                   # something the user should know that isn't about this moment
 
     def __init__(self, settings: Settings) -> None:
         super().__init__()
         self.settings = settings
         self.log = get_logger()
         self.profiles = ProfileStore(PROFILES_DIR)
-        self.store = GameStore(DB_PATH, SNAPSHOT_DIR)
+        self.store = GameStore(DB_PATH, SNAPSHOT_DIR, on_trouble=self._store_trouble)
         self.engines = EngineRegistry(ENGINES_PATH)
         self._ensure_engine()
         self.grabber = ScreenGrabber()
+        self._board_camera, self._window_camera = macos.Camera(), macos.Camera()
         self.tracker = GameTracker(confirm=True)  # a new position must show in two screenshots
         self.overlay = OverlayClient()  # drawn by a helper process so it can sit over full-screen apps
         self.overlay.setWindowOpacity(settings.overlay_opacity)
@@ -151,6 +176,10 @@ class LiveSession(QObject):
 
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.tick)
+        self._text_timer = QTimer(self)            # writes the game's text file once the moves pause
+        self._text_timer.setSingleShot(True)
+        self._text_timer.timeout.connect(self._write_pending_text)
+        self._text_due: int | None = None
         self.source = Source.from_dict(settings.source)
         self.white_bottom = settings.white_bottom
         self.guides_visible = settings.guides_mode == "always"  # switched on (or pinned)
@@ -160,6 +189,14 @@ class LiveSession(QObject):
         self.analysis: Analysis | None = None
         self.last_img = None
         self.last_rec = None
+        self._read_with = None      # the board profile last_rec was read with
+        self._features: tuple = (None, None)   # (picture, what extract() made of it)
+        self._tried: dict[str, tuple] = {}     # what was already tried on which picture (see _first_time)
+        self._reason: tuple = (None, None)     # (picture, why it can't be learned from)
+        self._known: OrderedDict = OrderedDict()  # finished analyses by position
+        self._asked = None          # the settings the current analysis was made with
+        self._activity = None       # keeps macOS from slowing us down while watching
+        self._away = False          # the window is on another desktop, or closed
         self.board_rect = QRect()
         self.window_title = ""
         self.status_text, self.status_level = (
@@ -169,7 +206,7 @@ class LiveSession(QObject):
         self._recheck_queued = False
         self._unsure_since: float | None = None   # when the screen stopped matching the tracked game
         self._stale_cleared = False                # arrows cleared because they'd be outdated
-        self._detect_backoff = 3.0                 # seconds between searches for a board that "moved"
+        self._detect_backoff = SEARCH_EVERY_S      # seconds between searches for a board that "moved"
         self._same_spot_finds = 0                  # searches that found the board where it already was
         self._debug_saved = 0
         self._covered = False
@@ -181,6 +218,8 @@ class LiveSession(QObject):
         self._window_since = 0.0                   # ...and since when it's been like that
         self._trace_frames = 0
         self._steady_thumb, self._steady_t = None, 0.0  # last look, to learn boards only when they're still
+        self._read_well = None      # the board profile that has read this board without trouble...
+        self._trouble_since: float | None = None   # ...and since when it can't
         self._board_lost = False    # the marked area stopped looking like a board: find it again
         self._lost_frames = 0
         self._absent_frames = 0     # frames with no legal-looking board in view
@@ -209,15 +248,20 @@ class LiveSession(QObject):
         self.evals: dict[int, float] = {}        # ply -> white-POV cp, for the live graph
         self._raw_evals: dict[int, tuple] = {}   # ply -> (cp, mate, best, depth, engine), flushed into the DB
         self._game_title = ""
+        for note in [*NOTES, *self.profiles.notes, *self.store.notes, *self.engines.notes]:
+            self.log.warning(note)
+        NOTES.clear()
         self.log.info("session start; screen recording allowed=%s; source=%s; engine profile=%s",
-                      macos.screen_capture_allowed(), self.source.label if self.source else None,
+                      macos.screen_capture_allowed(), self.source.name if self.source else None,
                       self.engine_profile.name if self.engine_profile else None)
+        self._view_changes = macos.on_view_change(self.look_now)
 
     # ------------------------------------------------------------ engines
 
     def _ensure_engine(self) -> None:
         s = self.settings
         path = s.stockfish_path if s.stockfish_path and Path(s.stockfish_path).exists() else find_stockfish()
+        self.engines.repair(path)
         made = self.engines.ensure_defaults(path)
         # Older builds shipped an engine inside the app; it's gone, so forget it (Stockfish takes over).
         self.engines.forget_bundled()
@@ -230,9 +274,23 @@ class LiveSession(QObject):
             prof.threads, prof.hash_mb = s.threads or prof.threads, s.hash_mb or prof.hash_mb
             self.engines.update_profile(prof)
             s.save()
-        if not self.engines.profile(s.active_engine_profile) and self.engines.profiles():
-            s.active_engine_profile = self.engines.profiles()[0].id
-            s.save()
+        self._use_working_engine()
+
+    def _use_working_engine(self) -> bool:
+        """If the engine in use isn't there any more (uninstalled, moved), switch to one that is."""
+        current = self.engines.profile(self.settings.active_engine_profile)
+        info = self.engines.engine(current.engine_id) if current else None
+        if info is not None and info.available:
+            return False
+        profiles = self.engines.profiles()
+        usable = [p for p in profiles if self.engines.engine(p.engine_id).available]
+        better = next(iter(usable or (profiles if current is None else [])), None)
+        if better is None or better.id == self.settings.active_engine_profile:
+            return False
+        self.settings.active_engine_profile = better.id
+        self.settings.save()
+        self.log.info("engine profile “%s” is used from now on", better.name)
+        return True
 
     @property
     def engine_profile(self):
@@ -332,7 +390,10 @@ class LiveSession(QObject):
     def set_status(self, text: str, level: str = "info") -> None:
         if (text, level) != (self.status_text, self.status_level):
             self.status_text, self.status_level = text, level
+            if self.source is not None:  # a window's title is private: the log gets only the app's name
+                text = text.replace(self.source.label, self.source.name)
             self.log.info("status [%s] %s", level, text)
+            text = self.status_text
             self.status_changed.emit(text, level)
 
     def _on_engine_ready(self, name: str) -> None:
@@ -341,6 +402,12 @@ class LiveSession(QObject):
         self.engine_changed.emit()
 
     def _on_engine_failed(self, message: str) -> None:
+        if self.engines.repair(find_stockfish()) or self._use_working_engine():
+            self._apply_engine()
+            self.set_status(f"The engine wasn't there any more. Now using {self.engine_label}.", "warn")
+            self.engines_changed.emit()
+            self._position_changed()
+            return
         self.engine_ok, self.engine_text = False, message
         self.engine_changed.emit()
         self.set_status(message, "error")
@@ -391,21 +458,29 @@ class LiveSession(QObject):
         s = self.source
         if s is None:
             return None, "Pick a window or screen area to watch."
+        self._away = False
         if s.kind == "screen":
+            if live_game_page(macos.title_at(s.rel)):
+                return None, LIVE_GAME_TEXT
             return QRect(*(round(v) for v in s.rel)), ""
         info = macos.window_info(s.window_id) if s.window_id else None
+        if info is not None and info.app != s.app and info.pid != s.pid:
+            info = None  # window numbers are handed out again after a restart: this one is another app's
         if info is None:
             info = macos.find_window(s.app, s.title)
             if info is None:
+                self._away = True
                 return None, f"Can't find the {s.app} window. Is it open?"
             s.window_id, s.pid = info.id, info.pid
             self._save_source()
-        self.window_title = info.title
+        if info.title != self.window_title:  # another page: look for its board straight away
+            self.window_title = info.title
+            self._last_detect, self._detect_backoff = 0.0, SEARCH_EVERY_S
         if live_game_page(info.title):
-            return None, ("This page is for live games against people, so MetalMate is paused here. "
-                          "It works in bot games, practice and analysis.")
+            return None, LIVE_GAME_TEXT
         moving = self._window_moving(info)
         if not info.onscreen:
+            self._away = True
             return None, (f"Waiting for {s.app}: switch to the desktop it's on (full-screen apps count). "
                           "The guides will appear there.")
         if moving:
@@ -439,7 +514,8 @@ class LiveSession(QObject):
 
     def _fine_tune(self, img, fit: float) -> None:
         """The board is read, but not with full certainty: line the crop up with the squares exactly."""
-        if fit > 2.5 or self.source.kind != "window" or time.monotonic() - self._last_nudge < 2.0:
+        if fit > 2.5 or self.source.kind != "window" or time.monotonic() - self._last_nudge < 2.0 \
+                or not self._first_time("fine-tune", img):
             return
         self._last_nudge = time.monotonic()
         h, w = img.shape[:2]
@@ -455,13 +531,14 @@ class LiveSession(QObject):
         """An unreadable board whose squares no longer line up with where we look has moved on the
         page (sites move the board when a game starts, a banner appears, the window is resized...).
         Look for it straight away rather than after several frames and the usual pause between searches."""
-        if self.source is None or self.source.kind != "window" or self._board_lost:
+        if self.source is None or self.source.kind != "window" or self._board_lost \
+                or not self._first_time("line up", img):
             return
         off = grid_misalignment(img)
         if off is not None and off > MAX_GRID_OFFSET:
             self.log.info("board no longer lined up (off by %.2f of a square): looking for it again", off)
             self._board_lost = True
-            self._same_spot_finds, self._detect_backoff, self._last_detect = 0, 3.0, 0.0
+            self._same_spot_finds, self._detect_backoff, self._last_detect = 0, SEARCH_EVERY_S, 0.0
 
     def _note_lost(self, lost: bool) -> None:
         if self.source is None or self.source.kind != "window":
@@ -472,19 +549,25 @@ class LiveSession(QObject):
             self._board_lost = True
 
     def _detect_board(self, info: macos.WindowInfo) -> bool:
-        """Find the board inside a window picked while it wasn't visible (at most every 3 s; less often
+        """Find the board inside a window picked while it wasn't visible (at most every 2 s; less often
         when searches keep finding it exactly where it was, i.e. it didn't move: then the pieces just
         can't be read, and searching again won't help)."""
-        if time.time() - self._last_detect < self._detect_backoff:
+        if time.monotonic() - self._last_detect < self._detect_backoff:
             # Searching is slow; in between, keep reading the last known spot if there is one.
             return self.source.rel is not None
-        self._last_detect = time.time()
-        img = macos.capture_window(info.id)
-        found = find_board(img) if img is not None else None
+        self._last_detect = time.monotonic()
+        img = self._window_camera.window(info.id)
+        # A page that hasn't changed since the last search still has no board on it.
+        new = img is not None and self._first_time("search", img)
+        found = find_board(img) if new else None
+        if TRACE:
+            self.log.info("trace search: %s picture, %s", "no" if img is None else "new" if new else "the same",
+                          "found a board" if found else "nothing found")
         if found is None:
             if self.source.rel is not None and not self._board_lost:
                 return True  # resized but no board found yet: keep the old spot for now
             return False
+        self._tried.pop("search", None)  # a found board may have to be found again
         f = info.w / img.shape[1]
         rel = [v * f for v in found]
         same_spot = self.source.rel is not None and max(abs(a - b) for a, b in zip(rel, self.source.rel)) < 6
@@ -494,14 +577,14 @@ class LiveSession(QObject):
         self._lost_frames = 0
         if same_spot:
             self._same_spot_finds += 1
-            self._detect_backoff = min(30.0, 3.0 * 2 ** self._same_spot_finds)
+            self._detect_backoff = min(30.0, SEARCH_EVERY_S * 2 ** self._same_spot_finds)
             self.log.info("board found where it already was (%d times); next search in %.0f s",
                           self._same_spot_finds, self._detect_backoff)
             if self._same_spot_finds >= 2:
                 self.set_status("I can see the board but can't read the pieces. If its look changed (piece set, "
                                 "colours, size), show the starting position or press Calibrate.", "warn")
             return True
-        self._same_spot_finds, self._detect_backoff = 0, 3.0
+        self._same_spot_finds, self._detect_backoff = 0, SEARCH_EVERY_S
         self.log.info("board located in %s at %s (window %dx%d)", self.source.app,
                       [round(v) for v in self.source.rel], info.w, info.h)
         self._save_source()
@@ -513,8 +596,21 @@ class LiveSession(QObject):
 
     def _grab(self, rect: QRect):
         if self.source is not None and self.source.kind == "window":
-            return macos.capture_window(self.source.window_id, (rect.x(), rect.y(), rect.width(), rect.height()))
+            return self._board_camera.window(self.source.window_id, (rect.x(), rect.y(), rect.width(), rect.height()))
         return self.grabber.grab(rect.x(), rect.y(), rect.width(), rect.height(), screen_scale_for(rect))
+
+    def _first_time(self, what: str, img) -> bool:
+        """Whether `what` is tried on this picture for the first time. The camera gives the same picture
+        again while nothing changes, and what failed on it once fails again (unless a board was learned)."""
+        before, version = self._tried.get(what, (None, None))
+        self._tried[what] = (img, self.profiles.version)
+        return before is not img or version != self.profiles.version
+
+    def _extract(self, img) -> Features:
+        """extract(), once per picture however many questions are asked about it."""
+        if self._features[0] is not img:
+            self._features = (img, extract(img))
+        return self._features[1]
 
     def _capture(self, rect: QRect, callback, force_hide: bool = False, after=None, on_blank=None) -> None:
         """Screenshot the board, call callback(img), then after(). Window sources are captured on
@@ -537,7 +633,7 @@ class LiveSession(QObject):
                 if img is None:
                     if not macos.screen_capture_allowed():
                         self.set_status(f"{APP_NAME} needs Screen Recording permission (see Settings).", "error")
-                elif img.size and float(img.std()) < 1.0 and macos.screen_capture_allowed():
+                elif img.size and is_blank(img) and macos.screen_capture_allowed():
                     # A window that's hidden (e.g. full-screen Safari on another desktop) or hasn't drawn
                     # yet comes back as a flat frame. That's not a permission problem: wait for it.
                     if on_blank:
@@ -571,13 +667,14 @@ class LiveSession(QObject):
         rect, why = self.resolve()
         if rect is not None and self.profile is None:
             img = self._grab(rect)
-            picked = self.profiles.pick_best(img) if img is not None else None
+            picked = self.profiles.pick_best(img, self._extract(img)) if img is not None else None
             if picked is not None:
                 self.set_profile(picked[0])
         if rect is not None:
             self.board_rect = rect
             self.overlay.set_board(rect, self.white_bottom)
-        self.timer.start(int(self.settings.interval_s * 1000))
+        self._activity = self._activity or macos.begin_watching("Following your chess game")
+        self.timer.start(self._interval_ms())
         self.running_changed.emit(True)
         if rect is None:
             self.set_status(why, "info")
@@ -587,13 +684,16 @@ class LiveSession(QObject):
             self.set_status(f"Watching {self.source.label}.", "ok")
             if self.settings.guides_mode != "always":
                 QTimer.singleShot(1500, self.peek_hint)
-        self.log.info("start watching %s (board=%s, visible=%s)", self.source.label, self.profile_id, rect is not None)
+        self.log.info("start watching %s (board=%s, visible=%s)", self.source.name, self.profile_id, rect is not None)
         self._position_changed()
         self.tick()
         return True
 
     def stop(self) -> None:
         self.timer.stop()
+        macos.end_watching(self._activity)
+        self._activity = None
+        self._write_pending_text()
         self.overlay.hide()
         self.speaker.stop()
         self.running_changed.emit(False)
@@ -608,10 +708,15 @@ class LiveSession(QObject):
 
     def _interval_ms(self) -> int:
         """The user's capture interval, but faster while the opponent is to move: that's when the
-        guides are needed as soon as possible. During your own turn nothing changes until you move."""
+        guides are needed as soon as possible. During your own turn nothing changes until you move, but
+        unless you chose a long interval it looks as often then too: a look at an unchanged board costs
+        next to nothing, and a winning move is soon covered by the site's "You won!"."""
         seconds = self.settings.interval_s
-        if self.tracker.board.turn != self.my_color() and self.settings.suggest_for == "me":
-            seconds = min(seconds, OPPONENT_INTERVAL_S)
+        waiting = self.tracker.board.turn != self.my_color() and self.settings.suggest_for == "me"
+        if self._away:
+            seconds = max(seconds, AWAY_INTERVAL_S)
+        elif waiting or seconds <= USUAL_INTERVAL_S:
+            seconds = min(seconds, QUICK_INTERVAL_S)
         return int(seconds * 1000)
 
     def attention(self) -> str:
@@ -669,15 +774,35 @@ class LiveSession(QObject):
             self._stale_cleared = False
             self.refresh_overlay()
 
+    def look_now(self) -> None:
+        """You switched desktops or apps: see right away whether the board is there."""
+        if self.running and self.source is not None and self.source.kind == "window":
+            self.tick()
+            for ms in (150, 400):  # macOS may tell us before the window is there
+                QTimer.singleShot(ms, self.tick)
+
     def tick(self) -> None:
+        """One look at the board. Whatever goes wrong in it is logged, and the next look comes as usual."""
         if self._busy or not self.running:
             return
+        try:
+            self._tick()
+        except Exception as exc:
+            self._busy = False
+            log_error("looking at the board", exc)
+            self.set_status("Something went wrong while looking at the board. Trying again…", "warn")
+
+    def _tick(self) -> None:
         rect, why = self.resolve()
         if rect is None:
             self._covered = False
             self.board_rect = QRect()
             self._sync_overlay()
+            if why == LIVE_GAME_TEXT:
+                self.speaker.stop()
             self.set_status(why, "info")
+            if self.timer.interval() != self._interval_ms():
+                self.timer.setInterval(self._interval_ms())
             return
         if rect != self.board_rect:
             self.board_rect = rect
@@ -700,7 +825,7 @@ class LiveSession(QObject):
         self._sync_overlay()
 
     def _process(self, img) -> None:
-        self.last_img = img
+        seen, self.last_img = img is self.last_img, img
         profile = self.profile
         if profile is None:
             if self._try_saved_boards(img):
@@ -710,16 +835,24 @@ class LiveSession(QObject):
             else:
                 self._recheck_soon()
             return
-        rec = recognize(img, profile)
-        self.last_rec = rec
+        if seen and self._read_with is profile and self.last_rec is not None:
+            rec = self.last_rec  # nothing on the board has changed since the last look
+        else:
+            rec = recognize(img, profile, self._extract(img))
+        self.last_rec, self._read_with = rec, profile
 
+        fit = plausibility(rec)
         # All 32 pieces at home but read as something else: that's the starting position seen with the
         # wrong piece shapes (another site's, say).
-        if rec.starting_squares() and rec.start_orientation() is None and self._relearn_if_start(img):
+        misread_start = rec.starting_squares() and rec.start_orientation() is None
+        if fit is not None and fit >= POOR_MATCH and not misread_start:
+            self._read_well, self._trouble_since = profile, None
+        elif self._trouble_since is None:
+            self._trouble_since = time.monotonic()
+        if misread_start and self._relearn_if_start(img):
             return
         # No legal-looking board in view: another tab, a popup, a page loading. Pause, don't end.
         # A reading that fits badly is no better: those are other piece shapes than the ones we know.
-        fit = plausibility(rec)
         if fit is None or fit < POOR_MATCH:
             if self._relearn_if_start(img):
                 return
@@ -733,14 +866,15 @@ class LiveSession(QObject):
                     (not self._game_title or self.window_title == self._game_title):
                 self._debug_saved += 1
                 try:
-                    self.log.info("unreadable board saved for diagnosis: %s", self.save_debug_snapshot(quiet=True))
-                except Exception:
-                    pass
+                    self.log.info("unreadable board saved for diagnosis: %s", self.save_debug_snapshot(auto=True))
+                except Exception as exc:
+                    log_error("saving a picture for diagnosis", exc)
             self._absent_frames += 1
             if self._absent_frames >= 2 and not self.board_absent:
                 self.board_absent = True
                 self.speaker.stop()
-                self.log.info("board out of view (title %r)", self.window_title)
+                self.log.info("board out of view (%s)", "same page" if self.window_title == self._game_title
+                              else "another page")  # which page is nobody's business, not even the log's
                 self.set_status("The board isn't in view (another tab?). Your game is paused and carries on "
                                 "when it's back.", "info")
                 self._sync_overlay()
@@ -753,7 +887,7 @@ class LiveSession(QObject):
             self.log.info("board back in view")
             self.set_status("Back to your game.", "ok")
         self._absent_frames = 0
-        self._same_spot_finds, self._detect_backoff = 0, 3.0
+        self._same_spot_finds, self._detect_backoff = 0, SEARCH_EVERY_S
 
         # Looking at a different page of the same window (another tab)? Then only moves that follow
         # from your game count straight away; anything else must stay on screen for a few seconds.
@@ -899,7 +1033,8 @@ class LiveSession(QObject):
         self._ply_base += len(before.move_stack)
         self.gap_plies.add(self._ply_base + 1)
         if self.game_id is not None:
-            self._segment = self.store.start_segment(self.game_id, self._ply_base + 1, self.tracker.board.fen(), "gap")
+            saved = self.store.start_segment(self.game_id, self._ply_base + 1, self.tracker.board.fen(), "gap")
+            self._segment = saved or self._segment + 1  # (it may be impossible to save right now)
             self.store.add_event(self.game_id, self._ply_base, "gap", "moves not seen")
         self.log.info("gap: continuing the same game at ply %d", self._ply_base + 1)
 
@@ -951,13 +1086,16 @@ class LiveSession(QObject):
             return
         if replaced:
             count = self._replace_moves(count, replaced)
-        new = self._last_moves(count)
+        if self.game_id is None and self.settings.record_games:
+            # Recording starts now, maybe late (it was just switched on, or saving failed so far).
+            count = len(board.move_stack)
+            if self._ply_base:  # and there's a gap behind us: the record starts after it
+                self._begin_game(board.root().fen(), mid_game=True)
+                self.history = [san for _, san, _ in self._last_moves(count)]
         gid = self._ensure_game()
         if gid is None:
             return
-        first_ply = self.current_ply() - count + 1
-        for i, (move, san, fen) in enumerate(new):
-            self.store.add_move(gid, first_ply + i, move, san, fen, self._segment)
+        self.store.add_moves(gid, self.current_ply() - count + 1, self._last_moves(count), self._segment)
         ply = self.current_ply()
         if ply <= 30 and not self.segment_mid_game and not self.gap_plies:
             name = openings.name_for(self.segment_start_fen, list(board.move_stack))
@@ -1010,13 +1148,29 @@ class LiveSession(QObject):
                 self.store.set_opening(gid, "")
         self.log.info("taken back and replaced from ply %d", ply)
 
-    def _write_text(self, gid: int | None) -> None:
+    def _write_text(self, gid: int | None, now: bool = False) -> None:
+        """Bring the game's text file up to date, once the moves pause (or right `now`)."""
+        if self._text_due not in (None, gid):
+            self._write_pending_text()
+        self._text_due = gid
+        if now:
+            self._write_pending_text()
+        elif gid is not None:
+            self._text_timer.start(TEXT_FILE_DELAY_MS)
+
+    def _write_pending_text(self) -> None:
+        self._text_timer.stop()
+        gid, self._text_due = self._text_due, None
         if gid is None or not self.settings.save_text_games:
             return
         try:
             self.store.write_text(gid, self.settings.text_dir, self.settings.text_format)
-        except OSError as exc:
-            self.log.warning("couldn't write text game: %s", exc)
+        except Exception as exc:  # e.g. the folder is on a disk that's gone
+            log_error("writing the game's text file", exc)
+
+    def _store_trouble(self, message: str) -> None:
+        """The game library can't be written (disk full, say). Following the game goes on regardless."""
+        self.notice.emit(message)
 
     def _maybe_snapshot(self, img, ply: int, final: bool = False) -> None:
         mode = self.settings.snapshot_mode
@@ -1031,6 +1185,7 @@ class LiveSession(QObject):
         gid, self.game_id = self.game_id, None
         if gid is None:
             return
+        self._write_pending_text()
         g = self.store.game(gid)
         if g is None:
             return
@@ -1042,7 +1197,7 @@ class LiveSession(QObject):
             if outcome is not None:
                 self.store.finish_game(gid, outcome.result(), outcome.termination.name.replace("_", " ").title())
                 self._over_id = gid  # the last move may still be taken back
-                self._write_text(gid)
+                self._write_text(gid, now=True)
             else:
                 if self.settings.snapshot_mode == "ends" and self.last_img is not None \
                         and self.current_ply() == g.ply_count:  # not while an earlier position is on screen
@@ -1054,7 +1209,19 @@ class LiveSession(QObject):
 
     # -------------------------------------------------------------- analysis
 
+    def _analysis_settings(self) -> tuple:
+        """What the engine's answer depends on, besides the position."""
+        s = self.settings
+        cfg, prof, _ = self.engines.config_for(s.active_engine_profile)
+        return cfg, prof.think_time if prof else 0, max(1, s.multipv)
+
+    def _wanted(self) -> tuple:
+        """When this changes, the current position is worth a new look."""
+        s = self.settings
+        return *self._analysis_settings(), s.suggest_for, s.my_color, s.analyse_all, s.opponent_hint
+
     def _position_changed(self) -> None:
+        self._asked = self._wanted()
         self._token += 1
         self.analysis = None
         self.speaker.stop()  # a move was played (or the game changed): stop repeating the old one
@@ -1072,12 +1239,25 @@ class LiveSession(QObject):
         mine = self.suggest_now(board)
         prof = self.engine_profile
         if prof and (mine or self.settings.analyse_all or self.settings.opponent_hint):
+            known = self._known.get((board.fen(), self._analysis_settings()))
+            if known is not None:  # seen before (a move taken back, say): the answer is still good
+                self._on_analysis(replace(known, token=self._token, board=board.copy()))
+                return
             self.engine.analyse(self._token, board, prof.think_time, max(1, self.settings.multipv))
         self.overlay.clear("Thinking…" if mine else "Opponent to move")
         self.analysis_changed.emit()
 
     def _on_analysis(self, analysis: Analysis) -> None:
+        if not analysis.final:
+            # A first look: show it when it's your move, but remember, record and say only the final word.
+            if analysis.token == self._token and analysis.lines and self.suggest_now():
+                self._show_analysis(analysis)
+            return
         key, ply = self._token_ply.pop(analysis.token, (None, None))
+        if analysis.lines and analysis.token == self._token:
+            self._known[analysis.board.fen(), self._analysis_settings()] = analysis
+            while len(self._known) > REMEMBERED:
+                self._known.popitem(last=False)
         if analysis.lines and key == self._game_key:
             best = analysis.lines[0]
             w = best.score.white()
@@ -1091,15 +1271,17 @@ class LiveSession(QObject):
                 self.store.set_eval(self.game_id, ply, cp, mate, best.move.uci(), best.depth, label)
         if analysis.token != self._token or not analysis.lines:
             return
+        self._show_analysis(analysis)
+        self._speak_best()
+
+    def _show_analysis(self, analysis: Analysis) -> None:
         self.analysis = analysis
         self.refresh_overlay()
         self.analysis_changed.emit()
-        board = self.tracker.board
-        mine = board.turn == self.my_color()
-        if self.settings.sound_on_my_turn and mine and self._announced != self._token:
+        if self.settings.sound_on_my_turn and self.tracker.board.turn == self.my_color() \
+                and self._announced != self._token:
             self._announced = self._token
             macos.play_sound("Tink")
-        self._speak_best()
 
     def _speak_best(self, force: bool = False) -> None:
         s = self.settings
@@ -1202,8 +1384,8 @@ class LiveSession(QObject):
             return
 
         def done(img) -> None:
-            self.last_img = img
-            self.last_rec = recognize(img, self.profile)
+            self.last_img, self._read_with = img, self.profile
+            self.last_rec = recognize(img, self.profile, self._extract(img))
             self._finish_record()
             if self.tracker.resync(self.last_rec.placement(self.white_bottom), turn=turn):
                 self._begin_game(self.tracker.board.fen(), mid_game=True)
@@ -1223,7 +1405,7 @@ class LiveSession(QObject):
         info = macos.window_info(s.window_id)
         if info is None or not info.onscreen:
             return None
-        full = macos.capture_window(info.id)
+        full = self._window_camera.window(info.id)
         found = find_board(full) if full is not None and full.size else None
         if found is None:
             return None
@@ -1243,7 +1425,7 @@ class LiveSession(QObject):
         """calibrate(), but if the screenshot isn't lined up with the squares (the board moved since it
         was found), find the board again and learn from that instead. Returns (profile, white_bottom, img)."""
         try:
-            profile, white_bottom = calibrate(img)
+            profile, white_bottom = calibrate(img, self._extract(img))
             return profile, white_bottom, img
         except GridError:
             fresh = self._fresh_board_crop()
@@ -1253,23 +1435,24 @@ class LiveSession(QObject):
             return profile, white_bottom, fresh
 
     def _steady(self, img) -> bool:
-        """Whether the board looks the same as at the previous look (at least 0.2 s ago). Sites animate
-        the pieces at the start of a game (chess.com spins them into place); learning a board from such
-        a frame would make every piece unreadable afterwards, so boards are only learned when still."""
-        thumb = np.asarray(Image.fromarray(img).convert("L").resize((32, 32), Image.BOX), np.float32)
+        """Whether the board looks the same as at the previous look (at least 0.2 s ago), everywhere on it.
+        Sites animate the pieces at the start of a game (chess.com spins them into place) and with every
+        move; learning a board from such a frame would make pieces unreadable afterwards, so boards are only
+        learned when they're still."""
+        thumb = np.asarray(Image.fromarray(img).convert("L").resize((64, 64), Image.BOX), np.float32)
         prev, prev_t = self._steady_thumb, self._steady_t
         now = time.monotonic()
         if prev is not None and now - prev_t < 0.2:
             return False
         self._steady_thumb, self._steady_t = thumb, now
-        return prev is not None and float(np.abs(thumb - prev).mean()) < 3.0
+        return prev is not None and float(np.abs(thumb - prev).max()) < 6.0
 
     def _try_saved_boards(self, img) -> bool:
         """Switch to a saved board that clearly fits what's on screen, if there is one (at most every 2 s)."""
-        if time.monotonic() - self._last_pick < 2.0:
+        if time.monotonic() - self._last_pick < 2.0 or not self._first_time("saved boards", img):
             return False
         self._last_pick = time.monotonic()
-        picked = self.profiles.pick_best(img)
+        picked = self.profiles.pick_best(img, self._extract(img))
         if picked is None or picked[0] == self.profile_id:
             return False
         self.log.info("this board matches the saved “%s”: using it", self.profiles.get(picked[0]).name)
@@ -1279,18 +1462,27 @@ class LiveSession(QObject):
     def _relearn_if_start(self, img) -> bool:
         """A board we have a profile for, but can't read, that shows the starting position: its look
         changed, or the profile was learned from a bad screenshot. Learn it again (at most every 3 s)."""
+        not_a_start, _ = self._tried.get("start", (None, None))
+        if not_a_start is img or mostly_sure(self.last_rec) and not self.last_rec.starting_squares():
+            return False
         try:
-            calibrate(img)  # quick: fails straight away unless this is the starting position
+            calibrate(img, self._extract(img))  # quick: fails straight away unless it's the starting position
         except GridError:
             pass            # the starting position, just not lined up: _learn_board finds the board again
         except CalibrationError:
+            self._first_time("start", img)
             return False
         if not self._steady(img):
             self._recheck_soon()   # still moving: look again in a moment
             return False
-        if time.time() - self._last_relearn < 3.0:
+        if self._read_well is self._read_with and time.monotonic() - self._trouble_since < RELEARN_AFTER_S:
+            # It was fine a moment ago, so its look hasn't changed: a piece is being moved or held up. In the
+            # first moves that looks like the start of a game too.
+            self._recheck_soon()
             return False
-        self._last_relearn = time.time()
+        if time.monotonic() - self._last_relearn < 3.0:
+            return False
+        self._last_relearn = time.monotonic()
         self.log.info("can't read a known board that shows the starting position: learning it again")
         ok, _ = self._learn_board(img, quiet=True)
         return ok
@@ -1300,7 +1492,9 @@ class LiveSession(QObject):
         try:
             profile, white_bottom, img = self._calibrate_lined_up(img)
         except CalibrationError as exc:
-            kind, message = explain_calibration_failure(img)
+            if self._reason[0] is not img:
+                self._reason = (img, explain_calibration_failure(img, self._extract(img)))
+            kind, message = self._reason[1]
             if isinstance(exc, GridError):
                 kind, message = "grid", str(exc)
             self.last_calibration = (kind, img)
@@ -1334,6 +1528,8 @@ class LiveSession(QObject):
         name = f"{self.source.name} board"
         existing = self.profiles.named(name)
         meta = self.profiles.save(profile, name, img, profile_id=existing.id if existing else None)
+        while self.profiles.notes:
+            self.log.warning(self.profiles.notes.pop(0))
         self.set_profile(meta.id)
         self.last_img = img
         self._finish_record()
@@ -1505,18 +1701,24 @@ class LiveSession(QObject):
         self._sync_overlay()
         self.update_interval()
         self.refresh_overlay()
-        if self.running:
+        if self.running and self._asked != self._wanted():  # not for a new colour or volume
             self._position_changed()
         self.view_changed.emit()
 
-    def save_debug_snapshot(self, quiet: bool = False) -> Path | None:
+    def save_debug_snapshot(self, auto: bool = False) -> Path | None:
+        """Keep what MetalMate sees right now. `auto`: saved unasked, and only the newest few are kept."""
         if self.last_img is None:
             return None
         DEBUG_DIR.mkdir(parents=True, exist_ok=True)
         stamp = time.strftime("%Y%m%d-%H%M%S") + f"-{int(time.time() * 1000) % 1000:03d}"
+        if auto:
+            stamp += "-auto"
+            for old in sorted(DEBUG_DIR.glob("*-auto.png"))[:1 - AUTO_DEBUG_KEPT]:
+                old.unlink(missing_ok=True)
+                old.with_suffix(".txt").unlink(missing_ok=True)
         Image.fromarray(self.last_img).save(DEBUG_DIR / f"{stamp}.png")
         lines = [f"tracked FEN: {self.tracker.board.fen()}", f"white at bottom: {self.white_bottom}",
-                 f"source: {self.source.label if self.source else '-'}", f"engine: {self.engine_text}"]
+                 f"source: {self.source.name if self.source else '-'}", f"engine: {self.engine_text}"]
         if self.last_rec is not None and self.profile is not None:
             rec = self.last_rec
             lines += ["recognised (as on screen):", rec.text(), f"empty threshold {self.profile.empty_fill:.3f}",
@@ -1524,15 +1726,18 @@ class LiveSession(QObject):
                       "margin (low = unsure):",
                       "\n".join(" ".join(f"{min(v, 99):5.1f}" for v in row) for row in rec.margin)]
         (DEBUG_DIR / f"{stamp}.txt").write_text("\n".join(lines) + "\n")
-        if not quiet:
+        if not auto:
             self.set_status(f"Saved debug snapshot {stamp}.", "ok")
         return DEBUG_DIR / f"{stamp}.png"
 
     def shutdown(self) -> None:
+        """Quitting: every step is tried, whatever happens to the others."""
         self.timer.stop()
-        self.speaker.stop()
-        self._finish_record()
-        self.overlay.close()
-        self.engine.shutdown()
-        self.grabber.close()
-        self.store.close()
+        for what, step in (("the voice", self.speaker.stop), ("the game", self._finish_record),
+                           ("the text file", self._write_pending_text), ("the guides", self.overlay.close),
+                           ("the engine", self.engine.shutdown), ("the camera", self.grabber.close),
+                           ("the library", self.store.close)):
+            try:
+                step()
+            except Exception as exc:
+                log_error(f"closing {what}", exc)

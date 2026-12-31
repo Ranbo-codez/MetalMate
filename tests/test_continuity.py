@@ -3,9 +3,7 @@
 Frames are rendered boards fed straight into the session; the window title is changed to
 simulate switching browser tabs."""
 from tests._qt import app  # noqa: F401  (offscreen Qt + scratch data folder; must be first)
-import os
 import sys
-import tempfile
 import unittest
 from pathlib import Path
 

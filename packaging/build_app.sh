@@ -70,12 +70,24 @@ cat > "$HELPER/Contents/Info.plist" <<PLIST
 </plist>
 PLIST
 
-# Ad-hoc signatures normally pin an app to its exact build (cdhash), so macOS would forget the
-# Screen Recording permission on every rebuild. Requiring only the bundle identifier keeps it.
-codesign --force --sign - --identifier "$APP_ID.guides" "$HELPER/Contents/MacOS/MetalMate Guides"
-codesign --force --sign - --identifier "$APP_ID" \
-  --requirements "=designated => identifier \"$APP_ID\"" "$APP"
+# Signing. With a certificate (METALMATE_SIGN_ID, the name or fingerprint of one in your keychain), macOS
+# ties the Screen Recording permission to that certificate. Without one the signature is "ad-hoc", which
+# normally pins an app to its exact build, so macOS would forget the permission on every rebuild; requiring
+# only the bundle identifier keeps it.
+# Either way with the hardened runtime, so no other program can inject code into MetalMate.
+SIGN_ID="${METALMATE_SIGN_ID:--}"
+HARDENED=(--options runtime --entitlements packaging/entitlements.plist)
+codesign --force --sign "$SIGN_ID" "${HARDENED[@]}" --identifier "$APP_ID.guides" "$HELPER/Contents/MacOS/MetalMate Guides"
+if [ "$SIGN_ID" = "-" ]; then
+  codesign --force --sign - "${HARDENED[@]}" --identifier "$APP_ID" \
+    --requirements "=designated => identifier \"$APP_ID\"" "$APP"
+else
+  codesign --force --sign "$SIGN_ID" "${HARDENED[@]}" --identifier "$APP_ID" "$APP"
+fi
 codesign --verify --strict "$APP"
+for signed in "$APP" "$HELPER/Contents/MacOS/MetalMate Guides"; do
+  codesign -d --verbose=2 "$signed" 2>&1 | grep -q "flags=.*runtime" || { echo "Not hardened: $signed" >&2; exit 1; }
+done
 
 # Every binary inside must be Apple Silicon and run on MIN_MACOS.
 "$VENV/bin/python" - "$APP" "$MIN_MACOS" <<'PYCHECK'

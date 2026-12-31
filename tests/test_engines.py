@@ -137,6 +137,7 @@ class InstallTest(unittest.TestCase):
              "browser_download_url": f"http://127.0.0.1:{port}/dl/fakefish-macos-universal.tar.gz"}]}
         (root / "repos" / "test" / "fakefish" / "releases" / "latest").write_text(json.dumps(release))
         cls.api = f"http://127.0.0.1:{port}"
+        engines.TEST_SERVERS.add(cls.api)
         threading.Thread(target=cls.server.serve_forever, daemon=True).start()
 
     @classmethod
@@ -211,6 +212,7 @@ class BottleInstallTest(unittest.TestCase):
                         "arm64_sonoma": {"url": f"{base}/bottles/{name}.tar.gz", "sha256": sha},
                         "sonoma": {"url": f"{base}/bottles/{name}.tar.gz", "sha256": sha}}}}}
             (root / "api" / "formula" / f"{name}.json").write_text(json.dumps(info))
+        engines.TEST_SERVERS.add(base)
         cls.old_api = engines.FORMULA_API
         engines.FORMULA_API = f"{base}/api/formula"
         threading.Thread(target=cls.server.serve_forever, daemon=True).start()
@@ -247,6 +249,49 @@ class BottleInstallTest(unittest.TestCase):
         _, (ok, message, _) = self.install(bottle("broken", "bin/broken"))
         self.assertFalse(ok)
         self.assertIn("checksum", message)
+
+    @unittest.skipUnless(catalog.machine_arch() == "arm64" and shutil.which("cc"), "needs a C compiler on Apple Silicon")
+    def test_libraries_the_engine_turns_out_to_need_come_along(self):
+        """Homebrew changes what a package depends on (Leela suddenly needed abseil, whose libraries need
+        each other). They're found from the package's description; ones nothing needs stay behind."""
+        work = Path(tempfile.mkdtemp(dir=self.tmp.name))
+        (work / "b.c").write_text("int one(void) { return 1; }\n")
+        (work / "a.c").write_text("int one(void);\nint two(void) { return 1 + one(); }\n")
+        (work / "engine.c").write_text(
+            '#include <stdio.h>\n#include <string.h>\nint two(void);\nint main(void) {\n  char s[4096];\n'
+            '  setvbuf(stdout, 0, _IONBF, 0);\n  while (fgets(s, sizeof s, stdin)) {\n'
+            '    if (!strncmp(s, "ucinewgame", 10)) continue;\n'
+            '    if (!strncmp(s, "uci", 3)) printf("id name Cfish %d\\nuciok\\n", two());\n'
+            '    if (!strncmp(s, "isready", 7)) puts("readyok");\n'
+            '    if (!strncmp(s, "go", 2)) puts("info depth 1 score cp 10 pv e2e4\\nbestmove e2e4");\n'
+            '    if (!strncmp(s, "quit", 4)) return 0;\n  }\n}\n')
+        cc = ["cc", "-Wl,-headerpad_max_install_names"]
+
+        def run(*args):
+            subprocess.run([*cc, *map(str, args)], check=True, capture_output=True, cwd=work)
+
+        run("-dynamiclib", "-o", "libb.1.dylib", "b.c", "-install_name", "@rpath/libb.1.dylib")
+        run("-dynamiclib", "-o", "liba.1.dylib", "a.c", "libb.1.dylib", "-Wl,-rpath,@loader_path",
+            "-install_name", "@@HOMEBREW_PREFIX@@/opt/libs/lib/liba.1.dylib")
+        run("-dynamiclib", "-o", "libunused.1.dylib", "b.c", "-install_name", "@rpath/libunused.1.dylib")
+        run("-o", "cfish", "engine.c", "liba.1.dylib")
+        site, base = Path(self.tmp.name) / "site", engines.FORMULA_API.removesuffix("/api/formula")
+        for name, deps, files in (
+                ("cfish", ["libs"], {"cfish/1.0/bin/cfish": ((work / "cfish").read_bytes(), 0o755)}),
+                ("libs", [], {f"libs/1.0/lib/{n}": ((work / n).read_bytes(), 0o644)
+                              for n in ("liba.1.dylib", "libb.1.dylib", "libunused.1.dylib")})):
+            data = _tar(files)
+            (site / "bottles" / f"{name}.tar.gz").write_bytes(data)
+            f = {"url": f"{base}/bottles/{name}.tar.gz", "sha256": hashlib.sha256(data).hexdigest()}
+            (site / "api" / "formula" / f"{name}.json").write_text(json.dumps(
+                {"name": name, "versions": {"stable": "1.0"}, "dependencies": deps,
+                 "bottle": {"stable": {"files": {"arm64_monterey": f}}}}))
+        reg, (ok, message, engine_id) = self.install(bottle("cfish", "bin/cfish"))
+        self.assertTrue(ok, message)
+        eng = reg.engine(engine_id)
+        self.assertEqual(eng.uci_name, "Cfish 2")
+        self.assertEqual(sorted(p.name for p in (Path(eng.path).parent.parent / "lib").iterdir()),
+                         ["liba.1.dylib", "libb.1.dylib"])
 
     def test_picks_the_package_for_this_macos_or_older(self):
         files = {k: {"url": k, "sha256": ""} for k in ("arm64_tahoe", "arm64_sonoma", "sonoma")}

@@ -7,7 +7,6 @@ Mid-game positions are built by cutting that screenshot into its 64 squares and 
 real piece tiles, recolouring a tile's background where a piece never stood on that square colour,
 and tinting last-move squares like chess.com does."""
 from tests._qt import app  # noqa: F401  (offscreen Qt + scratch data folder; must be first)
-import os
 import sys
 import unittest
 from pathlib import Path

@@ -95,11 +95,36 @@ class Piece:
         return _PIECES[symbol]
 
 
+# One object per kind of piece. Boards share them, so comparing two boards is mostly comparing addresses.
 _PIECES: dict[str, Piece] = {}
+_BY_KIND: dict[tuple[PieceType, Color], Piece] = {}
 for _t in PIECE_TYPES:
     for _c in COLORS:
         _p = Piece(_t, _c)
-        _PIECES[_p.symbol()] = _p
+        _PIECES[_p.symbol()] = _BY_KIND[_t, _c] = _p
+
+
+def parse_placement(fen: str) -> list[Optional[Piece]]:
+    """The 64 squares (a1, b1, ... h8) of a FEN's first part. ValueError if it isn't one."""
+    rows = fen.split("/")
+    if len(rows) != 8:
+        raise ValueError(f"expected 8 rows in position part of fen: {fen!r}")
+    squares: list[Optional[Piece]] = [None] * 64
+    for i, row in enumerate(rows):
+        r, f = 7 - i, 0
+        for c in row:
+            if c in "12345678":
+                f += int(c)
+            elif c in _PIECES:
+                if f > 7:
+                    raise ValueError(f"too many squares in rank of fen: {fen!r}")
+                squares[r * 8 + f] = _PIECES[c]
+                f += 1
+            else:
+                raise ValueError(f"invalid character in position part of fen: {fen!r}")
+        if f != 8:
+            raise ValueError(f"expected 8 squares in rank of fen: {fen!r}")
+    return squares
 
 
 class InvalidMoveError(ValueError):
@@ -430,36 +455,27 @@ class Board:
             rows.append(row + (str(empty) if empty else ""))
         return "/".join(rows)
 
-    def _parse_board_fen(self, fen: str) -> list[Optional[Piece]]:
-        rows = fen.split("/")
-        if len(rows) != 8:
-            raise ValueError(f"expected 8 rows in position part of fen: {fen!r}")
-        squares: list[Optional[Piece]] = [None] * 64
-        for i, row in enumerate(rows):
-            r, f = 7 - i, 0
-            for c in row:
-                if c.isdigit():
-                    f += int(c)
-                elif c in _PIECES:
-                    if f > 7:
-                        raise ValueError(f"too many squares in rank of fen: {fen!r}")
-                    squares[r * 8 + f] = _PIECES[c]
-                    f += 1
-                else:
-                    raise ValueError(f"invalid character in position part of fen: {fen!r}")
-            if f != 8:
-                raise ValueError(f"expected 8 squares in rank of fen: {fen!r}")
-        return squares
+    def differences(self, squares: list[Optional[Piece]]) -> list[Square]:
+        """The squares where the pieces aren't as in `squares` (see parse_placement)."""
+        return [sq for sq, (a, b) in enumerate(zip(self._squares, squares)) if a is not b and a != b]
+
+    def moves_since(self, squares: list[Optional[Piece]]) -> Optional[int]:
+        """How many moves ago the pieces last stood as in `squares` (1 = before the last move)."""
+        wanted = tuple(squares)
+        for back in range(1, len(self._keys)):
+            if self._keys[-1 - back][0] == wanted:
+                return back
+        return None
 
     def set_board_fen(self, fen: str) -> None:
-        self._squares = self._parse_board_fen(fen.strip())
+        self._squares = parse_placement(fen.strip())
         self.clear_stack()
 
     def set_fen(self, fen: str) -> None:
         parts = fen.split()
         if not parts:
             raise ValueError("empty fen")
-        squares = self._parse_board_fen(parts[0])
+        squares = parse_placement(parts[0])
         turn = parts[1] if len(parts) > 1 else "w"
         if turn not in ("w", "b"):
             raise ValueError(f"expected 'w' or 'b' for turn part of fen: {fen!r}")
@@ -692,6 +708,12 @@ class Board:
     def generate_legal_moves(self) -> Iterator[Move]:
         return iter(self._legal_list())
 
+    def legal_moves_touching(self, squares, leaving: bool = False) -> list[Move]:
+        """The legal moves from or to one of `squares` (with `leaving`, only from), in the usual order.
+        Much cheaper than working out all legal moves when only a few squares matter."""
+        return [m for m in self._pseudo_legal()
+                if (m.from_square in squares or (not leaving and m.to_square in squares)) and self._leaves_king_safe(m)]
+
     def is_legal(self, move: Move) -> bool:
         return bool(move) and move in self._legal_list()
 
@@ -739,7 +761,7 @@ class Board:
             undo.captured, undo.captured_square = captured, captured_sq
             s[captured_sq] = None
         s[move.from_square] = None
-        s[move.to_square] = Piece(move.promotion, moving.color) if move.promotion else moving
+        s[move.to_square] = _BY_KIND[move.promotion, moving.color] if move.promotion else moving
         if moving.piece_type == KING and abs(move.to_square - move.from_square) == 2:
             if move.to_square > move.from_square:
                 undo.rook_from, undo.rook_to = move.from_square + 3, move.from_square + 1
@@ -846,13 +868,13 @@ class Board:
         """The castling rights the pieces can actually back up (king and rook on their squares)."""
         s, rights = self._squares, self.castling_rights & BB_CORNERS
         out = 0
+        if not rights:
+            return out
         for king_sq, color, corners in ((E1, WHITE, (A1, H1)), (E8, BLACK, (A8, H8))):
-            k = s[king_sq]
-            if k is None or k != Piece(KING, color):
+            if s[king_sq] != _BY_KIND[KING, color]:
                 continue
             for c in corners:
-                r = s[c]
-                if rights & (1 << c) and r is not None and r == Piece(ROOK, color):
+                if rights & (1 << c) and s[c] == _BY_KIND[ROOK, color]:
                     out |= 1 << c
         return out
 

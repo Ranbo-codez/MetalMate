@@ -1,6 +1,5 @@
 """Recognition and grid-snapping checks on boards rendered offscreen."""
 from tests._qt import app  # noqa: F401  (offscreen Qt + scratch data folder; must be first)
-import os
 import random
 import sys
 import unittest

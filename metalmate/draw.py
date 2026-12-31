@@ -8,7 +8,7 @@ from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import QColor, QFont, QPainter, QPainterPath, QPen, QPolygonF
 
 from .review import winning_chances
-from .vision import square_to_image
+from .squares import square_to_image
 
 
 def square_center(square: chess.Square, white_bottom: bool, x0: float, y0: float, s: float) -> QPointF:

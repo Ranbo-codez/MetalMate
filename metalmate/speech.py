@@ -3,8 +3,8 @@
 The best move can be repeated until you play it: each new position stops whatever is being said."""
 from __future__ import annotations
 
+import os
 import re
-import shutil
 import subprocess
 
 from metalmate import mmchess as chess
@@ -57,7 +57,7 @@ def hint_words(board: chess.Board, move: chess.Move) -> str:
 
 
 def say_path() -> str | None:
-    return shutil.which("say") or ("/usr/bin/say" if shutil.os.path.exists("/usr/bin/say") else None)
+    return "/usr/bin/say" if os.path.exists("/usr/bin/say") else None
 
 
 def voices() -> list[tuple[str, str]]:

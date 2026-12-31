@@ -10,12 +10,18 @@ highlighted square, and a profile keeps working if the board is resized.
 from __future__ import annotations
 
 import functools
+import io
+import zipfile
+import zlib
 from dataclasses import dataclass
 from pathlib import Path
 
 from metalmate import mmchess as chess
 import numpy as np
 from PIL import Image
+
+from .files import write_atomic
+from .squares import image_to_square, square_to_image  # noqa: F401
 
 CELL = 48            # every square is resampled to CELL x CELL pixels
 POOL = 2             # descriptors are average-pooled by this factor (tolerates small misalignment)
@@ -28,7 +34,13 @@ HINT_SHADE = 0.86    # sites mark where a held piece can go by darkening the squ
 HINT_TOL = 14.0      # RGB distance below which a pixel counts as such a mark
 LUM_WEIGHT = 1.5     # brightness vs. silhouette weight in the descriptor
 PROFILE_VERSION = 1
+MIN_LINES = 0.55     # share of a board's inner grid lines that must be visible to take it for one
+TOP_BOARDS = 6       # the best-looking spots that are examined closely
+GRID_SAMPLES = 200   # rows (and columns) looked at when lining the grid up; more changes nothing
 MAX_GRID_OFFSET = 0.06  # a crop whose grid lines are off by more than this (in squares) isn't lined up
+
+DESCRIPTOR = 2 * (CELL // POOL) ** 2  # numbers in one square's descriptor
+PIECES = "PNBRQKpnbrqk"
 
 START_PLACEMENT = chess.STARTING_BOARD_FEN
 
@@ -43,7 +55,7 @@ class GridError(CalibrationError):
     look wrong later, so find the board again first."""
 
 
-def _make_masks() -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+def _make_masks() -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     c = int(round(CELL * CORNER))
     corners = np.zeros((CELL, CELL), bool)
     corners[:c, :c] = corners[:c, -c:] = corners[-c:, :c] = corners[-c:, -c:] = True
@@ -60,50 +72,54 @@ def _make_masks() -> tuple[np.ndarray, np.ndarray, np.ndarray]:
 
     edge = np.ones((CELL, CELL), bool)
     edge[FRAME:CELL - FRAME, FRAME:CELL - FRAME] = False
-    return weight, ring, edge
+
+    d = np.minimum(np.arange(CELL), np.arange(CELL)[::-1])
+    band = np.minimum.outer(d, d)
+    return weight, ring, edge, (band >= INNER[0]) & (band < INNER[1])
 
 
-WEIGHT, RING_MASK, EDGE_MASK = _make_masks()
+WEIGHT, RING_MASK, EDGE_MASK, INNER_MASK = _make_masks()
 _LUMA = np.array([0.299, 0.587, 0.114], np.float32)
 
 
-def image_to_square(row: int, col: int, white_bottom: bool) -> chess.Square:
-    """Map a screen cell (row 0 = top) to a chess square."""
-    if white_bottom:
-        return chess.square(col, 7 - row)
-    return chess.square(7 - col, row)
-
-
-def square_to_image(square: chess.Square, white_bottom: bool) -> tuple[int, int]:
-    """Inverse of image_to_square: (row, col) on screen."""
-    f, r = chess.square_file(square), chess.square_rank(square)
-    if white_bottom:
-        return 7 - r, f
-    return r, 7 - f
-
-
 def split_squares(img: np.ndarray) -> np.ndarray:
-    """(H, W, 3) board crop -> (64, CELL, CELL, 3) float32, row-major from the top-left."""
+    """(H, W, 3) board crop -> its 64 squares as colour planes: (3, 64, CELL, CELL) bytes, row-major
+    from the top-left. Planes of bytes keep the arithmetic that follows small and fast."""
     pil = Image.fromarray(img)
     size = 8 * CELL
     shrinking = pil.width >= size and pil.height >= size
     pil = pil.resize((size, size), Image.BOX if shrinking else Image.BILINEAR)
-    a = np.asarray(pil, np.float32)[:, :, :3]
-    return a.reshape(8, CELL, 8, CELL, 3).transpose(0, 2, 1, 3, 4).reshape(64, CELL, CELL, 3)
+    a = np.asarray(pil)[:, :, :3]
+    return a.reshape(8, CELL, 8, CELL, 3).transpose(4, 0, 2, 1, 3).reshape(3, 64, CELL, CELL)
 
 
 _PARITY = ((np.arange(64) // 8 + np.arange(64) % 8) % 2).astype(bool)  # light/dark pattern, row-major
 
 
+def _median(a: np.ndarray) -> np.ndarray:
+    """Median along the last axis. Sorting whole numbers is several times faster than np.median."""
+    a, n = np.sort(a, axis=-1), a.shape[-1]
+    return (a[..., (n - 1) // 2].astype(np.float32) + a[..., n // 2]) / 2
+
+
+def _distance2(planes: np.ndarray, colour: np.ndarray) -> np.ndarray:
+    """Squared RGB distance of every pixel in (3, N, ...) planes from each of N colours, (N, 3)."""
+    total = None
+    for plane, c in zip(planes, np.asarray(colour, np.float32).T):
+        d = plane - c.reshape(-1, *[1] * (plane.ndim - 1))
+        d *= d
+        total = d if total is None else np.add(total, d, out=total)
+    return total
+
+
 def _ring_mode(ring: np.ndarray) -> np.ndarray:
-    """Most common colour in each square's edge ring (works for highlighted squares)."""
-    out = np.empty((ring.shape[0], 3), np.float32)
-    for i, px in enumerate(ring):
-        q = (px // 16).astype(np.int32)
-        keys = q[:, 0] * 256 + q[:, 1] * 16 + q[:, 2]
-        top = np.bincount(keys).argmax()
-        out[i] = px[keys == top].mean(axis=0)
-    return out
+    """Most common colour in each square's edge ring, (3, N, R) -> (N, 3). Works for highlighted squares."""
+    r, g, b = (ring >> 4).astype(np.int32)
+    keys = r * 256 + g * 16 + b                                       # (N, R)
+    n = len(keys)
+    counts = np.bincount((keys + 4096 * np.arange(n)[:, None]).ravel(), minlength=4096 * n).reshape(n, 4096)
+    common = keys == counts.argmax(axis=1)[:, None]
+    return ((ring * common).sum(axis=-1, dtype=np.float32) / common.sum(axis=1)).T
 
 
 def _backgrounds(squares: np.ndarray) -> np.ndarray:
@@ -111,21 +127,21 @@ def _backgrounds(squares: np.ndarray) -> np.ndarray:
     per-square median can land on the piece. Instead, read the board's two square colours from all
     squares of each parity and use them wherever enough of the ring still shows that colour; only
     squares that don't (highlights) fall back to their own most common edge colour."""
-    ring = squares[:, RING_MASK]                                      # (64, R, 3)
-    ring_med = np.median(ring, axis=1)
+    ring = squares[:, :, RING_MASK]                                   # (3, 64, R)
+    ring_med = _median(ring).T                                        # (64, 3)
     bg = np.empty((64, 3), np.float32)
     for parity in (False, True):
-        idx = np.flatnonzero(_PARITY == parity)
-        board_colour = np.median(ring_med[idx], axis=0)
-        showing = (np.linalg.norm(ring[idx] - board_colour, axis=-1) < BG_TOL).mean(axis=1)
-        own = _ring_mode(ring[idx])
-        bg[idx] = np.where((showing >= 0.2)[:, None], board_colour, own)
+        bg[_PARITY == parity] = np.median(ring_med[_PARITY == parity], axis=0)
+    showing = (_distance2(ring, bg) < BG_TOL ** 2).mean(axis=1)
+    own = np.flatnonzero(showing < 0.2)
+    if own.size:
+        bg[own] = _ring_mode(ring[:, own])
     return bg
 
 
 def highlighted_squares(img: np.ndarray, white_bottom: bool) -> set[chess.Square]:
     """Squares coloured differently from the others of their shade: the last move, on sites that mark it."""
-    own = _ring_mode(split_squares(img)[:, RING_MASK])
+    own = _ring_mode(split_squares(img)[:, :, RING_MASK])
     out = set()
     for parity in (False, True):
         idx = np.flatnonzero(_PARITY == parity)
@@ -137,13 +153,41 @@ def highlighted_squares(img: np.ndarray, white_bottom: bool) -> set[chess.Square
 def _inner_backgrounds(squares: np.ndarray) -> np.ndarray:
     """The colour just inside each square's edge, read from all squares of that colour together. The
     same as the background on plain boards; themed ones frame their squares in another shade."""
-    d = np.minimum(np.arange(CELL), np.arange(CELL)[::-1])
-    band = np.minimum.outer(d, d)
-    med = np.median(squares[:, (band >= INNER[0]) & (band < INNER[1])], axis=1)      # (64, 3)
+    med = _median(squares[:, :, INNER_MASK]).T                        # (64, 3)
     out = np.empty((64, 3), np.float32)
     for parity in (False, True):
         out[_PARITY == parity] = np.median(med[_PARITY == parity], axis=0)
     return out
+
+
+def _rows_as_bits(mask: np.ndarray) -> np.ndarray:
+    """(N, CELL, CELL) booleans -> (N, CELL) whole numbers, one bit per pixel of a row."""
+    packed = np.zeros((*mask.shape[:2], 8), np.uint8)
+    packed[:, :, :CELL // 8] = np.packbits(mask, axis=-1, bitorder="little")
+    return packed.view("<u8")[..., 0]
+
+
+_EDGE_BITS = _rows_as_bits(EDGE_MASK[None])
+
+
+def _flood_from_edge(open_: np.ndarray) -> np.ndarray:
+    """The pixels reachable from each square's edge through `open_` pixels (up, down, left and right).
+    A whole row of pixels is one number here, so spreading sideways is a couple of shifts."""
+    bits = _rows_as_bits(open_)
+    reach = bits & _EDGE_BITS
+    one = np.uint64(1)
+    while True:
+        before = reach.copy()
+        for _ in range(4):
+            reach |= ((reach << one) | (reach >> one)) & bits
+        for rows in (range(1, CELL), range(CELL - 2, -1, -1)):  # one sweep down, one sweep up
+            step = -1 if rows.step > 0 else 1
+            for y in rows:
+                reach[:, y] |= reach[:, y + step] & bits[:, y]
+        if np.array_equal(reach, before):
+            break
+    out = reach.astype("<u8")[..., None].view(np.uint8)[:, :, :CELL // 8]
+    return np.unpackbits(out, axis=-1, bitorder="little").astype(bool)
 
 
 def _silhouettes(squares: np.ndarray) -> np.ndarray:
@@ -151,37 +195,25 @@ def _silhouettes(squares: np.ndarray) -> np.ndarray:
     background-coloured pixels. Filling from the edge (rather than thresholding) keeps the
     inside of a white piece on a light square, as long as the piece has an outline."""
     bg = _backgrounds(squares)                                        # (64, 3)
-    diff = np.linalg.norm(squares - bg[:, None, None, :], axis=-1)    # (64, C, C)
+    d2 = _distance2(squares, bg)                                      # (64, C, C)
     # Textured boards need a looser match; measure the texture only on pixels near the background,
     # so piece pixels in the ring can't inflate it (which used to swallow whole pieces).
-    ring_d = diff[:, RING_MASK]
-    near = np.where(ring_d < 45, ring_d, np.nan)
-    with np.errstate(all="ignore"):
-        spread = np.nan_to_num(np.nanmedian(near, axis=1))
+    ring = np.sort(d2[:, RING_MASK], axis=1)
+    near = (ring < 45 ** 2).sum(axis=1)
+    row, last = np.arange(64), np.maximum(near - 1, 0)
+    spread = np.where(near > 0, (np.sqrt(ring[row, last // 2]) + np.sqrt(ring[row, (last + 1) // 2])) / 2, 0)
     tol = np.clip(spread * 3, BG_TOL, 45.0)
-    similar = diff < tol[:, None, None]
-    similar |= np.linalg.norm(squares - _inner_backgrounds(squares)[:, None, None, :], axis=-1) < BG_TOL
+    similar = d2 < (tol ** 2)[:, None, None]
+    similar |= _distance2(squares, _inner_backgrounds(squares)) < BG_TOL ** 2
     # The dots and rings shown while you hold a piece are part of the square, not a piece: a ring
     # around a piece would otherwise turn it into a solid disc.
-    similar |= np.linalg.norm(squares - HINT_SHADE * bg[:, None, None, :], axis=-1) < HINT_TOL
-
-    reach = similar & EDGE_MASK
-    for _ in range(CELL * 3):
-        grown = reach.copy()
-        grown[:, 1:, :] |= reach[:, :-1, :]
-        grown[:, :-1, :] |= reach[:, 1:, :]
-        grown[:, :, 1:] |= reach[:, :, :-1]
-        grown[:, :, :-1] |= reach[:, :, 1:]
-        grown &= similar
-        if np.array_equal(grown, reach):
-            break
-        reach = grown
-    return ~reach
+    similar |= _distance2(squares, HINT_SHADE * bg) < HINT_TOL ** 2
+    return ~_flood_from_edge(similar)
 
 
 def _pool(a: np.ndarray) -> np.ndarray:
-    n = CELL // POOL
-    return a.reshape(a.shape[0], n, POOL, n, POOL).mean(axis=(2, 4))
+    a = sum(a[:, i::POOL] for i in range(POOL))
+    return sum(a[:, :, i::POOL] for i in range(POOL)) / POOL ** 2
 
 
 @dataclass
@@ -194,7 +226,8 @@ class Features:
 def extract(img: np.ndarray) -> Features:
     squares = split_squares(img)
     mask = _silhouettes(squares).astype(np.float32) * WEIGHT
-    lum = (squares @ _LUMA) / 255.0
+    r, g, b = squares
+    lum = (r * _LUMA[0] + g * _LUMA[1] + b * _LUMA[2]) / 255.0
     area = mask.sum(axis=(1, 2))
     desc = np.concatenate(
         [_pool(mask).reshape(64, -1), LUM_WEIGHT * _pool(lum * mask).reshape(64, -1)], axis=1
@@ -213,25 +246,32 @@ class BoardProfile:
     empty_fill: float       # fill fraction separating empty squares from occupied ones
 
     def save(self, path: Path) -> None:
-        path.parent.mkdir(parents=True, exist_ok=True)
+        out = io.BytesIO()
         np.savez_compressed(
-            path,
+            out,
             templates=self.templates,
             labels=np.array(self.labels),
             empty_fill=self.empty_fill,
             cell=CELL,
             version=PROFILE_VERSION,
         )
+        write_atomic(path, out.getvalue())
 
     @classmethod
     def load(cls, path: Path) -> "BoardProfile | None":
+        """None if the file is missing, damaged or from an incompatible version."""
         try:
-            d = np.load(path)
-            if int(d["version"]) != PROFILE_VERSION or int(d["cell"]) != CELL:
-                return None
-            return cls(d["templates"], [str(s) for s in d["labels"]], float(d["empty_fill"]))
-        except (OSError, KeyError, ValueError):
+            with np.load(io.BytesIO(path.read_bytes()), allow_pickle=False) as d:
+                if int(d["version"]) != PROFILE_VERSION or int(d["cell"]) != CELL:
+                    return None
+                templates, labels = d["templates"].astype(np.float32), [str(s) for s in d["labels"]]
+                empty_fill = float(d["empty_fill"])
+        except (OSError, KeyError, ValueError, TypeError, EOFError, zipfile.BadZipFile, zlib.error):
             return None
+        if templates.shape != (len(labels), DESCRIPTOR) or not set(PIECES) <= set(labels) or \
+                not np.isfinite(templates).all() or not 0 < empty_fill < 1:
+            return None
+        return cls(templates, labels, empty_fill)
 
 
 @dataclass
@@ -296,11 +336,11 @@ def _opening_positions() -> dict[bytes, chess.Board]:
     return out
 
 
-def calibrate(img: np.ndarray) -> tuple[BoardProfile, bool]:
+def calibrate(img: np.ndarray, features: Features | None = None) -> tuple[BoardProfile, bool]:
     """Build a profile from a screenshot of the board in the starting position, or one or two moves
     into the game (playing Black, you may never see the starting position).
     Returns the profile and whether White is at the bottom of the screen."""
-    f = extract(img)
+    f = features or extract(img)
     fill = f.fill.reshape(8, 8)
     ranked = np.argsort(-f.fill)
     occupied = np.zeros(64, bool)
@@ -331,8 +371,9 @@ def calibrate(img: np.ndarray) -> tuple[BoardProfile, bool]:
     return BoardProfile(f.desc[idx].copy(), labels, threshold), white_bottom
 
 
-def recognize(img: np.ndarray, profile: BoardProfile) -> Recognition:
-    f = extract(img)
+def recognize(img: np.ndarray, profile: BoardProfile, features: Features | None = None) -> Recognition:
+    """Read the pieces. `features` (from extract) saves the work when several profiles are tried."""
+    f = features or extract(img)
     t = profile.templates
     d2 = (f.desc ** 2).sum(1)[:, None] - 2 * f.desc @ t.T + (t ** 2).sum(1)[None, :]
     d2 = np.maximum(d2, 0)
@@ -352,17 +393,27 @@ def recognize(img: np.ndarray, profile: BoardProfile) -> Recognition:
     return Recognition(grid, f.fill.reshape(8, 8), margin.reshape(8, 8))
 
 
+def _line_strength(lines: np.ndarray) -> np.ndarray:
+    """How strong an edge there is between neighbouring pixels along `lines` (N, length, 3): the median
+    over the lines, so (length - 1,)."""
+    steps = np.abs(np.diff(lines.astype(np.int16), axis=1))
+    return _median(steps.sum(axis=-1, dtype=np.int16).T)
+
+
 def _fit_lines(profile: np.ndarray, start: float, step: float) -> tuple[float, float, float]:
     """Find 9 evenly spaced grid lines in an edge-strength profile near the guess.
     Returns (start, step, strength ratio vs. the profile's median)."""
     p = np.convolve(profile, [0.5, 1.0, 0.5], mode="same")
-    idx = np.arange(len(p), dtype=np.float64)
     steps = np.arange(step * 0.94, step * 1.06, 0.1)[:, None, None]
     starts = np.arange(start - 0.3 * step, start + 0.3 * step, 0.5)[None, :, None]
     k = np.arange(9)[None, None, :]
     # A boundary at continuous coordinate X sits between pixels X-1 and X, i.e. diff index X-1.
     pos = starts + k * steps - 1
-    vals = np.interp(pos, idx, p, left=0.0, right=0.0)
+    inside = (pos >= 0) & (pos <= len(p) - 1)
+    pos = np.where(inside, pos, 0.0)
+    left = pos.astype(np.intp)
+    share = pos - left
+    vals = (p[left] * (1 - share) + p[np.minimum(left + 1, len(p) - 1)] * share) * inside
     score = vals[..., 1:8].sum(-1) + 0.5 * (vals[..., 0] + vals[..., 8])
     i, j = np.unravel_index(score.argmax(), score.shape)
     best_step, best_start = float(steps[i, 0, 0]), float(starts[0, j, 0])
@@ -375,17 +426,18 @@ def refine_grid(img: np.ndarray, x: float, y: float, w: float, h: float) -> tupl
 
     Horizontally adjacent squares always alternate colour, so a true vertical grid line
     shows an edge in almost every row: the per-column *median* edge strength peaks there
-    and is barely affected by pieces. Same for rows. Returns None if no clear grid is found.
+    and is barely affected by pieces. Same for rows. Every few rows (columns) are enough for
+    the median; the positions along them keep the picture's full sharpness.
+    Returns None if no clear grid is found.
     """
-    a = img.astype(np.float32)
-    gx = np.abs(np.diff(a, axis=1)).sum(-1)
-    gy = np.abs(np.diff(a, axis=0)).sum(-1)
-    r0, r1 = int(max(0, y + 0.05 * h)), int(min(a.shape[0], y + 0.95 * h))
-    c0, c1 = int(max(0, x + 0.05 * w)), int(min(a.shape[1], x + 0.95 * w))
+    r0, r1 = int(max(0, y + 0.05 * h)), int(min(img.shape[0], y + 0.95 * h))
+    c0, c1 = int(max(0, x + 0.05 * w)), int(min(img.shape[1], x + 0.95 * w))
     if r1 - r0 < 16 or c1 - c0 < 16:
         return None
-    bx, sx, qx = _fit_lines(np.median(gx[r0:r1], axis=0), x, w / 8)
-    by, sy, qy = _fit_lines(np.median(gy[:, c0:c1], axis=1), y, h / 8)
+    rows = img[r0:r1:max(1, (r1 - r0) // GRID_SAMPLES), :, :3]
+    cols = img[:, c0:c1:max(1, (c1 - c0) // GRID_SAMPLES), :3].transpose(1, 0, 2)
+    bx, sx, qx = _fit_lines(_line_strength(rows), x, w / 8)
+    by, sy, qy = _fit_lines(_line_strength(cols), y, h / 8)
     if min(qx, qy) < 3.0 or abs(sx - sy) > 0.04 * max(sx, sy):
         return None
     return bx, by, 8 * sx, 8 * sy
@@ -394,8 +446,7 @@ def refine_grid(img: np.ndarray, x: float, y: float, w: float, h: float) -> tupl
 def _checker_contrast(crop: np.ndarray) -> float:
     """How strongly the squares' background colours alternate like a chessboard.
     ~1 for a real board, ~0 for anything else."""
-    squares = split_squares(crop)
-    bg = np.median(squares[:, RING_MASK], axis=1).reshape(8, 8, 3)
+    bg = _median(split_squares(crop)[:, :, RING_MASK]).T.reshape(8, 8, 3)
     parity = (np.add.outer(np.arange(8), np.arange(8)) % 2).astype(bool)
     a, b = bg[parity], bg[~parity]
     spread = (np.median(np.linalg.norm(a - np.median(a, 0), axis=1))
@@ -428,37 +479,46 @@ def find_board(img: np.ndarray, min_board_px: int = 160) -> tuple[float, float, 
     scale = min(1.0, 560 / max(h0, w0))
     small = np.asarray(
         Image.fromarray(img).resize((max(1, round(w0 * scale)), max(1, round(h0 * scale))), Image.BOX),
-        np.float32,
+        np.int16,
     )[:, :, :3]
     H, W = small.shape[:2]
     # 2-px differences so an anti-aliased boundary still registers on both of its pixels.
-    ex = np.zeros((H, W), np.float32)
+    ex = np.zeros((H, W), bool)
     ex[:, 1:-1] = np.abs(small[:, 2:] - small[:, :-2]).sum(-1) > 36
-    ey = np.zeros((H, W), np.float32)
+    ey = np.zeros((H, W), bool)
     ey[1:-1, :] = np.abs(small[2:] - small[:-2]).sum(-1) > 36
-    cy = np.vstack([np.zeros((1, W), np.float32), np.cumsum(ex, axis=0)])  # cy[y, x]: edges in column x above y
-    cx = np.hstack([np.zeros((H, 1), np.float32), np.cumsum(ey, axis=1)])  # cx[y, x]: edges in row y left of x
+    cy = np.zeros((H + 1, W), np.float32)   # cy[y, x]: edges in column x above y
+    np.cumsum(ex, axis=0, out=cy[1:])
+    cx = np.zeros((H, W + 1), np.float32)   # cx[y, x]: edges in row y left of x
+    np.cumsum(ey, axis=1, out=cx[:, 1:])
 
+    # Try every size, big ones first. Most sizes and spots are ruled out without looking at them one by
+    # one: a spot can't score more than the best runs of edges found anywhere in its columns and rows.
     candidates = []
     s_min = max(6.0, min_board_px * scale / 8)
-    for s in np.arange(s_min, min(H, W) / 8 + 0.01, 0.25):
+    for s in np.arange(s_min, min(H, W) / 8 + 0.01, 0.25)[::-1]:
         L = int(round(8 * s))
         ny, nx = H - L + 1, W - L + 1
         if ny <= 0 or nx <= 0:
             continue
-        total = np.zeros((ny, nx), np.float32)
-        for k in range(1, 8):
-            o = int(round(k * s))
-            total += cy[L:L + ny, o:o + nx] - cy[0:ny, o:o + nx]   # vertical line at x0 + o
-            total += cx[o:o + ny, L:L + nx] - cx[o:o + ny, 0:nx]   # horizontal line at y0 + o
-        score = total / (14 * L)
-        i = int(score.argmax())
-        y0, x0 = divmod(i, nx)
-        candidates.append((float(score.flat[i]), x0, y0, L))
+        offsets = [int(round(k * s)) for k in range(1, 8)]
+        down = cy[L:] - cy[:ny]           # edges on the L pixels below each spot...
+        across = cx[:, L:] - cx[:, :nx]   # ...and to the right of it
+        col, row = down.max(axis=0), across.max(axis=1)
+        best_x = sum(col[o:o + nx] for o in offsets)
+        best_y = sum(row[o:o + ny] for o in offsets)
+        need = 14 * L * max(MIN_LINES, candidates[TOP_BOARDS - 1][0] if len(candidates) >= TOP_BOARDS else 0.0)
+        ys = np.flatnonzero(best_y + best_x.max() >= need)
+        xs = np.flatnonzero(best_x + best_y.max() >= need)
+        if not len(ys) or not len(xs):
+            continue
+        total = sum(down[np.ix_(ys, xs + o)] + across[np.ix_(ys + o, xs)] for o in offsets)
+        i, j = divmod(int(total.argmax()), len(xs))
+        candidates.append((float(total[i, j]) / (14 * L), int(xs[j]), int(ys[i]), L))
+        candidates.sort(reverse=True)
 
-    candidates.sort(reverse=True)
-    for score, x0, y0, L in candidates[:6]:
-        if score < 0.55:
+    for score, x0, y0, L in candidates[:TOP_BOARDS]:
+        if score < MIN_LINES:
             break
         x, y, side = x0 / scale, y0 / scale, L / scale
         refined = refine_grid(img, x, y, side, side)
@@ -477,16 +537,21 @@ def find_board(img: np.ndarray, min_board_px: int = 160) -> tuple[float, float, 
 BLANK, NOT_A_BOARD, NOT_START = "blank", "not_a_board", "not_start"
 
 
-def explain_calibration_failure(img: np.ndarray | None) -> tuple[str, str]:
+def is_blank(img: np.ndarray, spread: float = 1.0) -> bool:
+    """Whether a screenshot is one flat colour (a window that isn't drawn, or that we may not see)."""
+    return float(img[::max(1, img.shape[0] // 96), ::max(1, img.shape[1] // 96)].std()) < spread
+
+
+def explain_calibration_failure(img: np.ndarray | None, features: Features | None = None) -> tuple[str, str]:
     """Returns (kind, message) for a screenshot that calibrate() rejected."""
-    if img is None or img.size == 0 or float(img.std()) < 6.0:
+    if img is None or img.size == 0 or is_blank(img, 6.0):
         return BLANK, ("The screenshot of that window came back blank, so macOS isn't letting MetalMate see it. "
                        "Allow MetalMate under Screen Recording in System Settings, then relaunch MetalMate "
                        "(macOS only applies that permission after a relaunch).")
     if img.shape[0] < 64 or img.shape[1] < 64 or _checker_contrast(img) < 0.5:
         return NOT_A_BOARD, ("The marked area doesn't line up with a chessboard any more. The page may have "
                              "scrolled, zoomed or resized. Use “Choose window…” to mark the board again.")
-    pieces = int((extract(img).fill > 0.12).sum())
+    pieces = int(((features or extract(img)).fill > 0.12).sum())
     return NOT_START, (f"I can see about {pieces} pieces, but learning a new board needs the starting position "
                        "(all 32 pieces on their home squares). Start a new game or open an analysis board in the "
                        "starting position. MetalMate will then learn the board by itself, or press Calibrate.")

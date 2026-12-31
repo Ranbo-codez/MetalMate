@@ -12,7 +12,10 @@ from dataclasses import dataclass
 from metalmate import mmchess as chess
 from PySide6.QtCore import QObject, Signal
 
-from .engines import EngineConfig
+from .engines import EngineConfig, start_engine
+from .log import get_logger
+
+QUICK_LOOK = 0.15  # seconds until the first arrows; they're updated as the engine thinks further
 
 # A search that's cut short still gives the game review its evaluation, unless it had less than this
 # (seconds). Measured with Stockfish: from here on it's close enough to a full think not to change a
@@ -38,6 +41,7 @@ class Analysis:
     lines: list[Line]
     engine: str = ""          # the engine's own name, e.g. "Stockfish 19"
     profile: str = ""         # the profile it ran under, e.g. "Stockfish · Balanced"
+    final: bool = True        # False: a first look, the engine is still thinking
 
 
 def hash_limit_mb() -> int:
@@ -104,15 +108,18 @@ class EngineWorker(QObject):
 
     def _run(self) -> None:
         opened_with = None
+        tried = None  # the position being tried again after the engine died on it
         while True:
             with self._cv:
                 while self._alive and self._request is None:
                     self._cv.wait()
                 if not self._alive:
                     break
-                token, board, think_time, multipv = self._request
+                request = self._request
+                token, board, think_time, multipv = request
                 self._request = None
                 config = self._config
+            thinking = False
             try:
                 if config is None:
                     raise LookupError("no engine")
@@ -122,21 +129,39 @@ class EngineWorker(QObject):
                     opened_with = config
                     if self._outdated():  # the board changed while the engine was starting
                         continue
-                began = time.monotonic()
+
+                def report(infos: list[dict], final: bool) -> None:
+                    lines = [Line(i["pv"], i["score"], i.get("depth", 0)) for i in infos if i.get("pv") and "score" in i]
+                    if final or lines:
+                        self.finished.emit(Analysis(token, board, lines, self._name, config.label, final))
+
+                began, thinking = time.monotonic(), True
                 infos = self._engine.analyse(board, chess.engine.Limit(time=think_time), multipv=multipv,
-                                             stop=self._outdated)
+                                             stop=self._outdated,
+                                             progress=lambda infos: report(infos, False), look_after=QUICK_LOOK)
                 if self._outdated() and time.monotonic() - began < min(MIN_LOOK, think_time):
                     continue
-                lines = [Line(i["pv"], i["score"], i.get("depth", 0)) for i in infos if i.get("pv") and "score" in i]
-                self.finished.emit(Analysis(token, board, lines, self._name, config.label))
+                report(infos, True)
+                tried = None
             except Exception as exc:  # engine missing, blocked, crashed...
                 self._close()
                 opened_with = None
+                if self._outdated():
+                    continue
+                # Engines do crash or hang now and then, or get killed when memory is short. Start it again
+                # and give it the same position once more; only failing twice in a row is worth telling.
+                if thinking and isinstance(exc, (chess.engine.EngineTerminatedError, TimeoutError)) and tried != token:
+                    tried = token
+                    get_logger().warning("the engine stopped (%s); starting it again", exc)
+                    with self._cv:
+                        self._request = self._request or request
+                    continue
+                get_logger().warning("engine problem: %s: %s", type(exc).__name__, exc)
                 self.failed.emit(self._explain(config, exc))
         self._close()
 
     def _open(self, config: EngineConfig) -> chess.engine.SimpleEngine:
-        engine = chess.engine.SimpleEngine.popen_uci(list(config.command), timeout=15)
+        engine = start_engine(config.command, free=config.free)
         opts = engine.options
         wanted: dict = {}
         if "Threads" in opts:

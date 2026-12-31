@@ -2,23 +2,25 @@
 from __future__ import annotations
 
 import time
+from pathlib import Path
 
 from metalmate import mmchess as chess
 from PySide6.QtCore import QMimeData, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QDrag, QFont, QGuiApplication, QKeySequence, QPixmap, QShortcut
 from PySide6.QtWidgets import (QAbstractItemView, QFileDialog, QHBoxLayout, QInputDialog, QLabel, QLineEdit,
-                               QListWidget, QListWidgetItem, QMenu, QMessageBox, QPlainTextEdit, QStackedWidget,
+                               QListWidget, QListWidgetItem, QMenu, QPlainTextEdit, QStackedWidget,
                                QVBoxLayout, QWidget)
 
 from .. import macos
 from ..draw import short_eval
+from ..files import write_atomic
 from ..overlay import Arrow
 from ..review import MARK_COLORS
 from ..session import LiveSession
 from ..storage import GameRow
 from . import icons, theme
-from .controls import (BoardPanel, Card, Chip, ElidedLabel, EmptyState, EvalGraph, FlowLayout, MoveList, ResultBadge, button, clear_layout,
-                       icon_button, label)
+from .controls import (BoardPanel, Card, Chip, ElidedLabel, EmptyState, EvalGraph, FlowLayout, MoveList, ResultBadge, ask,
+                       button, clear_layout, icon_button, label, menu_text, tell, tip)
 
 MIME = "application/x-metalmate-games"
 RESULTS = [("Any result", "all"), ("Wins", "win"), ("Losses", "loss"), ("Draws", "draw"), ("Unfinished", "unfinished")]
@@ -54,7 +56,7 @@ class GameRowWidget(QWidget):
         for grp in groups[:4]:
             d = QLabel()
             d.setFixedSize(8, 8)
-            d.setToolTip(grp["name"])
+            d.setToolTip(tip(grp["name"]))
             d.setStyleSheet(f"background: {grp['color']}; border-radius: 4px;")
             dots.addWidget(d)
         lay.addLayout(dots)
@@ -232,6 +234,10 @@ class GamesPage(QWidget):
         self.list.itemSelectionChanged.connect(self._selection_changed)
         self.list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.list.customContextMenuRequested.connect(self._list_menu)
+        self.list.verticalScrollBar().valueChanged.connect(lambda _: self._fill_rows())
+        self.list.verticalScrollBar().rangeChanged.connect(lambda *_: self._fill_rows())
+        self._games: dict[int, GameRow] = {}
+        self._groups: dict[int, list[dict]] = {}
         mid.addWidget(self.list, 1)
         mid_w = QWidget()
         mid_w.setLayout(mid)
@@ -383,21 +389,21 @@ class GamesPage(QWidget):
         self._fill_collections()
         keep = set(self.list.selected_ids()) or ({self.game.id} if self.game else set())
         games = self._query()
+        scrolled = self.list.verticalScrollBar().value()
         self.list.blockSignals(True)
         self.list.clear()
+        self._games, self._groups = {g.id: g for g in games}, self.store.groups_by_game()
         for g in games:
             item = QListWidgetItem()
             item.setData(Qt.ItemDataRole.UserRole, g.id)
             item.setSizeHint(QSize(300, 56))
             self.list.addItem(item)
-            row = GameRowWidget(g, self.store.groups_of(g.id), None)
-            row.star_clicked.connect(self._toggle_favorite)
-            self.list.setItemWidget(item, row)
             if g.id in keep:
                 item.setSelected(True)
         self.list.blockSignals(False)
-        total = len(self.store.list_games())
-        self.count.setText(f"{total} recorded")
+        self.list.verticalScrollBar().setValue(scrolled)
+        self._fill_rows()
+        self.count.setText(f"{self.store.count()} recorded")
         mb = self.store.storage_bytes() / (1024 * 1024)
         snaps = self.store.snapshot_count()
         self.storage.setText(f"{snaps} screenshots · {mb:.1f} MB" if snaps else "")
@@ -411,12 +417,26 @@ class GamesPage(QWidget):
             self.list.item(0).setSelected(True)
         self._selection_changed()
 
+    def _fill_rows(self) -> None:
+        """Build the rows that can be seen. A library of a thousand games opens as fast as one of ten."""
+        height = max(self.list.viewport().height(), 56)
+        for i in range(self.list.count()):
+            item = self.list.item(i)
+            r = self.list.visualItemRect(item)
+            if r.top() > 2 * height:
+                break
+            if r.bottom() < -height or self.list.itemWidget(item) is not None:
+                continue
+            g = self._games[item.data(Qt.ItemDataRole.UserRole)]
+            row = GameRowWidget(g, self._groups.get(g.id, []), None)
+            row.star_clicked.connect(self._toggle_favorite)
+            self.list.setItemWidget(item, row)
+
     def _fill_collections(self) -> None:
         cl = self.collections
         cl.blockSignals(True)
         cl.clear()
-        total = len(self.store.list_games())
-        favs = len(self.store.list_games(favorites=True))
+        total, favs = self.store.count(), self.store.count(favorites=True)
         for key, text, ic, n in (("all", "All games", "games", total), ("favorites", "Favourites", "star", favs)):
             it = QListWidgetItem(icons.icon(ic), f"{text}   {n}")
             it.setData(Qt.ItemDataRole.UserRole, key)
@@ -484,8 +504,7 @@ class GamesPage(QWidget):
             self.reload()
 
     def _delete_group(self, gid: int) -> None:
-        if QMessageBox.question(self, "Delete group", "Delete this group? The games stay in your library.") == \
-                QMessageBox.StandardButton.Yes:
+        if ask(self, "Delete group", "Delete this group? The games stay in your library."):
             self.store.delete_group(gid)
             if self.collection == gid:
                 self.collection = "all"
@@ -516,8 +535,7 @@ class GamesPage(QWidget):
         clear_layout(self.filter_chips)
         active = []
         if self.result_filter != "all":
-            active.append((dict(RESULTS)[[k for k, v in RESULTS if v == self.result_filter][0]] if False else
-                           next(t for t, v in RESULTS if v == self.result_filter), "result_filter", "all"))
+            active.append((next(t for t, v in RESULTS if v == self.result_filter), "result_filter", "all"))
         if self.color_filter:
             active.append((next(t for t, v in COLORS if v == self.color_filter), "color_filter", None))
         if self.sort != "newest":
@@ -551,7 +569,7 @@ class GamesPage(QWidget):
         m.clear()
         ids = self.list.selected_ids()
         for g in self.store.groups():
-            m.addAction(g["name"], lambda gid=g["id"]: self._add_to_group(ids, gid))
+            m.addAction(menu_text(g["name"]), lambda gid=g["id"]: self._add_to_group(ids, gid))
         if self.store.groups():
             m.addSeparator()
         m.addAction(icons.icon("plus"), "New group…", lambda: self._add_to_group(ids, self._new_group()))
@@ -578,7 +596,7 @@ class GamesPage(QWidget):
         m.addAction(icons.icon("star"), "Favourite", self._bulk_favorite)
         gm = m.addMenu(icons.icon("folder"), "Add to group")
         for g in self.store.groups():
-            gm.addAction(g["name"], lambda gid=g["id"]: self._add_to_group(ids, gid))
+            gm.addAction(menu_text(g["name"]), lambda gid=g["id"]: self._add_to_group(ids, gid))
         gm.addAction("New group…", lambda: self._add_to_group(ids, self._new_group()))
         if isinstance(self.collection, int):
             m.addAction("Remove from this group", lambda: self._remove_from_group(ids))
@@ -600,7 +618,7 @@ class GamesPage(QWidget):
     def _bulk_favorite(self) -> None:
         ids = self.list.selected_ids()
         if ids:
-            all_fav = all(self.store.game(i).favorite for i in ids)
+            all_fav = all(g.favorite for g in map(self.store.game, ids) if g is not None)
             self.store.set_favorite(ids, not all_fav)
             self.reload()
 
@@ -629,12 +647,11 @@ class GamesPage(QWidget):
             ids = [i for i in ids if i != live]
             note = "\n\nThe game in progress is kept. To delete it, start a new game first (⌘N)."
             if not ids:
-                QMessageBox.information(self, "Game in progress", note.strip())
+                tell(self, "Game in progress", note.strip())
                 return
         n = len(ids)
         what = "this game" if n == 1 else f"these {n} games"
-        if QMessageBox.question(self, "Delete", f"Delete {what} and their text files? This can't be undone.{note}") != \
-                QMessageBox.StandardButton.Yes:
+        if not ask(self, "Delete", f"Delete {what} and their text files? This can't be undone.{note}"):
             return
         self.store.delete_games(ids, self.s.settings.text_dir)
         self.game = None
@@ -647,8 +664,11 @@ class GamesPage(QWidget):
         default = "MetalMate games.pgn" if len(ids) > 1 else f"game {ids[0]}.pgn"
         path, _ = QFileDialog.getSaveFileName(self, "Export as PGN", default, "PGN files (*.pgn)")
         if path:
-            with open(path, "w") as f:
-                f.write("\n\n".join(self.store.pgn(i) for i in sorted(ids)) + "\n")
+            try:
+                write_atomic(Path(path), "\n\n".join(self.store.pgn(i) for i in sorted(ids)) + "\n", mode=0o644)
+            except OSError as exc:
+                tell(self, "Couldn't export", f"The file couldn't be written: {exc.strerror or exc}", warning=True)
+                return
             self.actions.toast(f"Exported {len(ids)} game{'s' if len(ids) > 1 else ''}")
 
     def open_game(self, game_id: int) -> None:
@@ -807,7 +827,7 @@ class GamesPage(QWidget):
             st = self.s.settings
             path = self.store.write_text(self.game.id, st.text_dir, st.text_format)
             if path:
-                macos.reveal_in_finder(str(path))
+                macos.open_file(str(path))
 
     def _copy_pgn(self) -> None:
         if self.game:

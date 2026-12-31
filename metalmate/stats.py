@@ -5,6 +5,7 @@ games watched with "analyse my opponent's moves" off contribute less to those.""
 from __future__ import annotations
 
 import time
+import weakref
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 
@@ -79,6 +80,71 @@ def filter_games(games: list[GameRow], period_days: int | None = None, color: st
     return out
 
 
+@dataclass
+class Digest:
+    """What one game adds to the numbers. Working it out means replaying the game, so it's kept until the
+    game changes."""
+    accuracy: float | None
+    acpl: float | None
+    engines: frozenset
+    opening_sans: tuple                      # the first two moves
+    castled: str = "Never"
+    my_moves: int = 0
+    phase_accuracy: list = field(default_factory=list)     # (phase, accuracy) of each of my moves
+    phase_marks: list = field(default_factory=list)        # (phase, mark) of my marked moves
+    blunder_pieces: list = field(default_factory=list)
+    win_range: tuple | None = None           # my lowest and highest chance of winning
+
+
+_digests: "weakref.WeakKeyDictionary[GameStore, dict]" = weakref.WeakKeyDictionary()
+
+
+def digest(store: GameStore, g: GameRow) -> Digest | None:
+    replay = store.replay(g.id)
+    if replay is None:
+        return None
+    evals = store.evals(g.id)
+    me = chess.WHITE if g.my_color == "white" else chess.BLACK
+    movers, gaps = replay.movers, replay.gaps
+    turn = chess.Board(g.start_fen).turn
+    marks = review.marks(evals, g.ply_count, turn, movers, gaps)
+    out = Digest(review.accuracy(evals, g.ply_count, turn, me, movers, gaps),
+                 review.centipawn_loss(evals, g.ply_count, me, movers, gaps),
+                 frozenset(store.eval_engines(g.id).values()), tuple(san for _, san in replay.moves[:2]))
+    for ply, (move, san) in enumerate(replay.moves, start=1):
+        if movers.get(ply) != me:
+            continue
+        out.my_moves += 1
+        board = replay.before[ply - 1]
+        phase = phase_of(board, ply)
+        lost = review.loss(evals, ply, me) if ply not in gaps else None
+        if lost is not None:
+            out.phase_accuracy.append((phase, review.move_accuracy(lost)))
+        if ply in marks:
+            out.phase_marks.append((phase, marks[ply]))
+            piece = board.piece_at(move.from_square) if marks[ply] == "??" else None
+            if piece:
+                out.blunder_pieces.append(PIECE_NAMES[piece.piece_type])
+        if san.startswith("O-O-O"):
+            out.castled = "Queenside"
+        elif san.startswith("O-O") and out.castled == "Never":
+            out.castled = "Kingside"
+    wins = [review.win_percent(v, me) for v in evals.values()]
+    out.win_range = (min(wins), max(wins)) if wins else None
+    return out
+
+
+def _digests_for(store: GameStore, games: list[GameRow]):
+    """Every game with its digest, working out only those that are new or changed."""
+    known, evals = _digests.setdefault(store, {}), store.eval_state()
+    for g in games:
+        state = (g.ply_count, g.ended_at, g.my_color, evals.get(g.id))
+        if g.id not in known or known[g.id][0] != state:
+            known[g.id] = (state, digest(store, g))
+        if known[g.id][1] is not None:
+            yield g, known[g.id][1]
+
+
 def compute(store: GameStore, period_days: int | None = None, color: str | None = None,
             group_id: int | None = None, opponent: str | None = None) -> dict:
     games = filter_games(store.list_games(group_id=group_id), period_days, color, opponent)
@@ -106,18 +172,8 @@ def compute(store: GameStore, period_days: int | None = None, color: str | None 
     durations = []
     best_acc = longest = quickest_win = biggest_comeback = None
 
-    for g in games:
-        replay = store.replay(g.id)
-        if replay is None:
-            continue
-        evals = store.evals(g.id)
-        me = chess.WHITE if g.my_color == "white" else chess.BLACK
-        movers, gaps = replay.movers, replay.gaps
-        turn = chess.Board(g.start_fen).turn
-        acc = review.accuracy(evals, g.ply_count, turn, me, movers, gaps)
-        acpl = review.centipawn_loss(evals, g.ply_count, me, movers, gaps)
-        marks = review.marks(evals, g.ply_count, turn, movers, gaps)
-
+    for g, d in _digests_for(store, games):
+        acc = d.accuracy
         total.add(g.outcome, acc)
         by_color[g.my_color].add(g.outcome, acc)
         by_opponent[g.opponent or "Unknown"].add(g.outcome, acc)
@@ -127,9 +183,9 @@ def compute(store: GameStore, period_days: int | None = None, color: str | None 
         terminations[g.termination or ("Unfinished" if g.outcome == "unfinished" else "Result set by you")] += 1
         if acc is not None:
             accuracy_series.append((g.started_at, acc, g.id))
-        if acpl is not None:
-            acpl_list.append(acpl)
-        for e in set(store.eval_engines(g.id).values()):
+        if d.acpl is not None:
+            acpl_list.append(d.acpl)
+        for e in d.engines:
             engines[e] += 1
         if g.duration_s and 0 < g.duration_s < 6 * 3600:
             durations.append(g.duration_s)
@@ -143,39 +199,23 @@ def compute(store: GameStore, period_days: int | None = None, color: str | None 
         per_day[time.strftime("%Y-%m-%d", lt)] += 1
         per_week[time.strftime("%G-W%V", lt)][g.outcome] += 1
 
-        if not g.mid_game and replay.moves:
-            sans = [san for _, san in replay.moves]
+        if not g.mid_game and d.opening_sans:
             if g.my_color == "white":
-                first_white[sans[0]] += 1
-            elif len(sans) > 1:
-                replies[sans[0]][sans[1]] += 1
-        castled = "Never"
-        for ply, (move, san) in enumerate(replay.moves, start=1):
-            if movers.get(ply) != me:
-                continue
-            my_moves_total += 1
-            board = replay.before[ply - 1]
-            phase = phase_of(board, ply)
-            lost = review.loss(evals, ply, me) if ply not in gaps else None
-            if lost is not None:
-                phase_acc[phase].append(review.move_accuracy(lost))
-            if ply in marks:
-                mark_totals[marks[ply]] += 1
-                phase_marks[phase][marks[ply]] += 1
-                if marks[ply] == "??":
-                    piece = board.piece_at(move.from_square)
-                    if piece:
-                        blunder_pieces[PIECE_NAMES[piece.piece_type]] += 1
-            if san.startswith("O-O-O"):
-                castled = "Queenside"
-            elif san.startswith("O-O") and castled == "Never":
-                castled = "Kingside"
-        castling[castled] += 1
+                first_white[d.opening_sans[0]] += 1
+            elif len(d.opening_sans) > 1:
+                replies[d.opening_sans[0]][d.opening_sans[1]] += 1
+        my_moves_total += d.my_moves
+        for phase, value in d.phase_accuracy:
+            phase_acc[phase].append(value)
+        for phase, mark in d.phase_marks:
+            mark_totals[mark] += 1
+            phase_marks[phase][mark] += 1
+        blunder_pieces.update(d.blunder_pieces)
+        castling[d.castled] += 1
 
         # Win chances from my side over the game: comebacks, blown wins, conversions.
-        wins = [review.win_percent(v, me) for p, v in sorted(evals.items())]
-        if wins:
-            low, high = min(wins), max(wins)
+        if d.win_range:
+            low, high = d.win_range
             if g.outcome == "win" and low <= 25:
                 comebacks += 1
                 if biggest_comeback is None or low < biggest_comeback[0]:

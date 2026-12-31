@@ -3,12 +3,12 @@ from __future__ import annotations
 
 from PySide6.QtCore import QRectF, QSize, Qt, Signal
 from PySide6.QtGui import QColor, QPainter, QPainterPath, QPixmap
-from PySide6.QtWidgets import (QGridLayout, QHBoxLayout, QInputDialog, QMenu, QMessageBox, QScrollArea, QStackedWidget,
-                               QVBoxLayout, QWidget)
+from PySide6.QtWidgets import (QGridLayout, QHBoxLayout, QInputDialog, QMenu, QScrollArea, QStackedWidget, QVBoxLayout,
+                               QWidget)
 
 from ..session import LiveSession
 from . import icons, theme
-from .controls import Card, Chip, EmptyState, button, clear_layout, icon_button, label
+from .controls import Card, Chip, EmptyState, ask, button, clear_layout, icon_button, label, tip
 
 
 class Thumb(QWidget):
@@ -45,7 +45,7 @@ class BoardCard(Card):
         text = QVBoxLayout()
         text.setSpacing(1)
         name = label(meta.name, "h3")
-        name.setToolTip(meta.name)
+        name.setToolTip(tip(meta.name))
         name.setMaximumWidth(150)
         text.addWidget(name)
         text.addWidget(label(meta.created_text, "faint"))
@@ -141,8 +141,7 @@ class BoardsPage(QWidget):
         meta = self.s.profiles.get(pid)
         if not meta:
             return
-        if QMessageBox.question(self, "Delete board", f"Delete “{meta.name}”? You can always calibrate again.") == \
-                QMessageBox.StandardButton.Yes:
+        if ask(self, "Delete board", f"Delete “{meta.name}”? You can always calibrate again."):
             self.s.profiles.delete(pid)
             if self.s.profile_id == pid:
                 self.s.set_profile(None)

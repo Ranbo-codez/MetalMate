@@ -9,9 +9,12 @@ from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import QApplication
 
 from . import macos
-from .config import APP_NAME, Settings
+from .config import APP_NAME, DATA_DIR, Settings
+from .files import only_copy
+from .log import catch_everything, get_logger
 from .session import LiveSession
 from .ui import theme
+from .ui.controls import tell
 from .ui.logo import app_icon, needs_window_icon
 from .ui.main_window import MainWindow
 from .ui.splash import Splash
@@ -48,8 +51,15 @@ def _test_installs(session: LiveSession, log_path: str, quit_app) -> None:
 
 
 def main() -> None:
+    catch_everything()
     # Started by "Relaunch": let the old copy finish quitting first.
     sys.argv = macos.wait_for_previous_instance(sys.argv)
+    claim = only_copy(DATA_DIR)
+    if type(claim) is int:  # MetalMate is running already: show that one instead
+        get_logger().info("already running (process %d)", claim)
+        if claim:
+            macos.activate_app(claim)
+        return
     QApplication.setApplicationName(APP_NAME)
     QApplication.setOrganizationName(APP_NAME)
     app = QApplication(sys.argv)
@@ -89,6 +99,8 @@ def main() -> None:
             QTimer.singleShot(250, window.run_onboarding)
         else:
             window.start_watching_if_ready()
+        if session.store.opened_with and not selftest_log:
+            QTimer.singleShot(400, lambda: tell(window, "Your game library", session.store.opened_with, warning=True))
 
     if splash is not None:
         splash.finished.connect(reveal)

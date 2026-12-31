@@ -87,8 +87,11 @@ class GameNode:
     def is_end(self) -> bool:
         return not self.variations
 
-    def add_variation(self, move: Move, *, comment: str = "", nags: Optional[set[int]] = None) -> "ChildNode":
+    def add_variation(self, move: Move, *, comment: str = "", nags: Optional[set[int]] = None,
+                      san: str = "") -> "ChildNode":
+        """`san` is the move in SAN if it's known already; it saves working it out again."""
         node = ChildNode(self, move, comment=comment, nags=nags)
+        node.known_san = san
         self.variations.append(node)
         return node
 
@@ -115,9 +118,10 @@ class ChildNode(GameNode):
         self.move = move
         self.comment = comment
         self.nags = set(nags or ())
+        self.known_san = ""
 
     def san(self) -> str:
-        return self.parent.board().san(self.move)
+        return self.known_san or self.parent.board().san(self.move)
 
     def uci(self) -> str:
         return self.move.uci()
@@ -149,6 +153,8 @@ class Game(GameNode):
 # ---------------------------------------------------------------- writing
 
 def _escape(value: str) -> str:
+    """A tag's value on one line, whatever it holds (names come from window titles)."""
+    value = "".join(c if c.isprintable() else " " for c in value)
     return value.replace("\\", "\\\\").replace('"', '\\"')
 
 
@@ -162,19 +168,24 @@ def export(game: Game, columns: int = 80) -> str:
     if game.comment:
         tokens.append(_comment(game.comment))
     board = game.board()
+    white, number = board.turn, board.fullmove_number
+    nodes = list(game.mainline())
+    walk = not all(node.known_san for node in nodes)  # the board is only needed to work out SANs
     need_number = True
-    for node in game.mainline():
-        if board.turn:
-            tokens.append(f"{board.fullmove_number}.")
+    for node in nodes:
+        if white:
+            tokens.append(f"{number}.")
         elif need_number:
-            tokens.append(f"{board.fullmove_number}...")
-        tokens.append(board.san(node.move))
+            tokens.append(f"{number}...")
+        tokens.append(node.known_san or board.san(node.move))
         tokens.extend(f"${nag}" for nag in sorted(node.nags))
         need_number = False
         if node.comment:
             tokens.append(_comment(node.comment))
             need_number = True
-        board.push(node.move)
+        if walk:
+            board.push(node.move)
+        white, number = not white, number + (not white)
     tokens.append(game.headers.get("Result", "*"))
     text, line = [], ""
     for tok in tokens:

@@ -2,12 +2,15 @@
 empty states, toasts, and the chess widgets (board, eval bar, eval graph, move list)."""
 from __future__ import annotations
 
+import html
+
 from metalmate import mmchess as chess
 from PySide6.QtCore import (Property, QEasingCurve, QPoint, QPointF, QPropertyAnimation, QRect, QRectF, QSize, Qt,
                             QTimer, Signal)
 from PySide6.QtGui import QColor, QFont, QLinearGradient, QPainter, QPainterPath, QPen
-from PySide6.QtWidgets import (QAbstractButton, QButtonGroup, QFrame, QHBoxLayout, QLabel, QLayout, QPushButton,
-                               QScrollArea, QSizePolicy, QToolButton, QToolTip, QVBoxLayout, QWidget)
+from PySide6.QtWidgets import (QAbstractButton, QApplication, QButtonGroup, QFrame, QHBoxLayout, QLabel, QLayout,
+                               QMessageBox, QPushButton, QScrollArea, QSizePolicy, QToolButton, QToolTip, QVBoxLayout,
+                               QWidget)
 
 from .. import draw
 from ..overlay import Arrow
@@ -18,8 +21,43 @@ from . import icons, theme
 
 # ---------------------------------------------------------------- basics
 
+def plain(w: QLabel) -> QLabel:
+    """Show a label's text as it is. Names come from window titles, engines and files; left to itself, Qt
+    would treat one that looks like HTML as HTML."""
+    w.setTextFormat(Qt.TextFormat.PlainText)
+    return w
+
+
+def tip(text: str) -> str:
+    """The same for tooltips, which have no such switch."""
+    return f"<qt>{html.escape(text)}</qt>" if "<" in text else text
+
+
+def menu_text(name: str) -> str:
+    """A name in a menu or on a button, where a single & would underline the next letter."""
+    return name.replace("&", "&&")
+
+
+def _box(parent, title: str, text: str, icon, buttons) -> QMessageBox:
+    box = QMessageBox(icon, title, text, buttons, parent)
+    box.setTextFormat(Qt.TextFormat.PlainText)
+    return box
+
+
+def tell(parent, title: str, text: str, warning: bool = False) -> None:
+    _box(parent, title, text, QMessageBox.Icon.Warning if warning else QMessageBox.Icon.Information,
+         QMessageBox.StandardButton.Ok).exec()
+
+
+def ask(parent, title: str, text: str) -> bool:
+    yes = QMessageBox.StandardButton.Yes
+    box = _box(parent, title, text, QMessageBox.Icon.Question, yes | QMessageBox.StandardButton.No)
+    box.exec()
+    return box.standardButton(box.clickedButton()) == yes
+
+
 def label(text: str = "", role: str | None = None, wrap: bool = False) -> QLabel:
-    w = QLabel(text)
+    w = plain(QLabel(text))
     if role:
         w.setProperty("role", role)
     w.setWordWrap(wrap)
@@ -288,7 +326,7 @@ class SettingRow(QWidget):
         lay.setSpacing(18)
         text = QVBoxLayout()
         text.setSpacing(3)
-        t = QLabel(title)
+        t = plain(QLabel(title))
         t.setFont(theme.font(13, QFont.Weight.DemiBold))
         text.addWidget(t)
         if description:
@@ -329,6 +367,7 @@ class ElidedLabel(QLabel):
 
     def __init__(self, text: str = "", role: str | None = None) -> None:
         super().__init__(text)
+        plain(self)
         if role:
             self.setProperty("role", role)
         self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
@@ -336,7 +375,7 @@ class ElidedLabel(QLabel):
 
     def setText(self, text: str) -> None:
         super().setText(text)
-        self.setToolTip(text)
+        self.setToolTip(tip(text))
 
     def paintEvent(self, _event) -> None:
         p = QPainter(self)
@@ -350,6 +389,7 @@ class ElidedLabel(QLabel):
 class Chip(QLabel):
     def __init__(self, text: str = "", color: str = theme.TEXT_2, bg: str = theme.SURFACE_2) -> None:
         super().__init__(text)
+        plain(self)
         self.set_style(color, bg)
 
     def set_style(self, color: str, bg: str) -> None:
@@ -373,20 +413,30 @@ class ResultBadge(QLabel):
 
 
 class StatusDot(QWidget):
-    """A small dot; pulses gently while `live`."""
+    """A small dot; pulses gently while `live`. Only while MetalMate is the app in front: nobody sees it
+    behind the game, and repainting a window twenty times a second costs battery."""
 
     def __init__(self, size: int = 8) -> None:
         super().__init__()
         self.setFixedSize(size + 8, size + 8)
         self._color = QColor(theme.TEXT_3)
         self._phase = 0.0
+        self._live = False
         self._timer = QTimer(self)
         self._timer.timeout.connect(self._tick)
+        QApplication.instance().applicationStateChanged.connect(self._sync)
 
     def set_state(self, color: str, live: bool = False) -> None:
-        self._color = QColor(color)
-        self._timer.start(50) if live else self._timer.stop()
-        self._phase = 0.0
+        if (QColor(color), live) == (self._color, self._live):
+            return
+        self._color, self._live = QColor(color), live
+        self._sync()
+
+    def _sync(self, _state=None) -> None:
+        pulse = self._live and QApplication.applicationState() == Qt.ApplicationState.ApplicationActive
+        if pulse != self._timer.isActive():
+            self._timer.start(60) if pulse else self._timer.stop()
+            self._phase = 0.0
         self.update()
 
     def _tick(self) -> None:
@@ -416,6 +466,7 @@ class Toast(QLabel):
 
     def __init__(self, parent: QWidget) -> None:
         super().__init__(parent)
+        plain(self)
         self.setStyleSheet(f"background: {theme.SURFACE_3}; color: {theme.TEXT}; border: 1px solid {theme.BORDER};"
                            "border-radius: 10px; padding: 9px 14px; font-weight: 600;")
         self.hide()

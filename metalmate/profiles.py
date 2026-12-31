@@ -1,7 +1,8 @@
 """Saved board calibrations ("board profiles"), one per piece set / board theme."""
 from __future__ import annotations
 
-import json
+import io
+import re
 import time
 import uuid
 from dataclasses import asdict, dataclass
@@ -10,7 +11,8 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
-from .vision import BoardProfile, Recognition, recognize
+from .files import load_json, save_json, write_atomic
+from .vision import BoardProfile, Features, Recognition, extract, recognize
 
 
 @dataclass
@@ -56,25 +58,42 @@ def plausibility(rec: Recognition) -> float | None:
     return float(np.mean(np.log(np.clip(occupied, 1.0, 50.0)))) if occupied.size else 0.0
 
 
+def mostly_sure(rec: Recognition) -> bool:
+    """Whether most pieces are recognised beyond doubt. Then the board looks the way it was learned, even if
+    the position as a whole makes no sense (a piece in the air, a popup over a corner)."""
+    occupied = rec.margin[np.array([[s != "." for s in row] for row in rec.grid])]
+    return bool(occupied.size) and float((np.log(np.maximum(occupied, 1.0)) >= GOOD_MATCH).mean()) >= 0.75
+
+
 class ProfileStore:
     def __init__(self, root: Path) -> None:
         self.root = root
         self.root.mkdir(parents=True, exist_ok=True)
         self._index_path = root / "index.json"
         self._cache: dict[str, BoardProfile] = {}
+        self.version = 0  # goes up whenever a board is learned or deleted
+        self.notes: list[str] = []
         self._metas = self._read_index()
 
     def _read_index(self) -> dict[str, ProfileMeta]:
-        try:
-            raw = json.loads(self._index_path.read_text())
-            return {d["id"]: ProfileMeta(**d) for d in raw}
-        except (OSError, ValueError, KeyError, TypeError):
-            return {}
+        """The list of boards. Learned boards the list doesn't know (it was lost or damaged) are added again."""
+        metas = {}
+        for d in load_json(self._index_path, list, self.notes.append) or []:
+            try:
+                meta = ProfileMeta(str(d["id"]), str(d["name"]), float(d["created"]), float(d["updated"]))
+            except (KeyError, TypeError, ValueError):
+                continue
+            if re.fullmatch(r"\w+", meta.id):
+                metas[meta.id] = meta
+        for f in self.root.glob("*.npz"):
+            if f.stem not in metas and re.fullmatch(r"\w+", f.stem) and BoardProfile.load(f) is not None:
+                metas[f.stem] = ProfileMeta(f.stem, "Recovered board", f.stat().st_mtime, f.stat().st_mtime)
+                self.notes.append(f"board {f.stem} was missing from the list; added it again")
+        return metas
 
     def _write_index(self) -> None:
-        tmp = self._index_path.with_suffix(".tmp")
-        tmp.write_text(json.dumps([asdict(m) for m in self._metas.values()], indent=2))
-        tmp.replace(self._index_path)
+        self.version += 1
+        save_json(self._index_path, [asdict(m) for m in self._metas.values()])
 
     def list(self) -> list[ProfileMeta]:
         return sorted(self._metas.values(), key=lambda m: -m.updated)
@@ -103,12 +122,18 @@ class ProfileStore:
         else:
             meta = ProfileMeta(uuid.uuid4().hex[:12], name, now, now)
             self._metas[meta.id] = meta
-        profile.save(self.root / f"{meta.id}.npz")
-        img = Image.fromarray(preview)
-        img.thumbnail((240, 240))
-        img.save(self.preview_path(meta.id), quality=70)
-        self._cache[meta.id] = profile
-        self._write_index()
+        self._cache[meta.id] = profile  # usable right away, whether or not the disk plays along
+        self.version += 1
+        try:
+            profile.save(self.root / f"{meta.id}.npz")
+            img = Image.fromarray(preview)
+            img.thumbnail((240, 240))
+            jpg = io.BytesIO()
+            img.save(jpg, "JPEG", quality=70)
+            write_atomic(self.preview_path(meta.id), jpg.getvalue())
+            self._write_index()
+        except OSError as exc:
+            self.notes.append(f"couldn't save the board “{meta.name}”: {exc}")
         return meta
 
     def rename(self, profile_id: str, name: str) -> None:
@@ -126,14 +151,15 @@ class ProfileStore:
     def named(self, name: str) -> ProfileMeta | None:
         return next((m for m in self.list() if m.name == name), None)
 
-    def pick_best(self, img: np.ndarray) -> tuple[str, Recognition] | None:
+    def pick_best(self, img: np.ndarray, features: Features | None = None) -> tuple[str, Recognition] | None:
         """The profile that reads this screenshot as the most believable position, if any really fits."""
         best = None
+        features = features or extract(img)
         for meta in self.list():
             profile = self.load(meta.id)
             if profile is None:
                 continue
-            rec = recognize(img, profile)
+            rec = recognize(img, profile, features)
             score = plausibility(rec)
             if score is not None and score >= GOOD_MATCH and (best is None or score > best[0]):
                 best = (score, meta.id, rec)

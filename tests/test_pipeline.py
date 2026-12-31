@@ -1,6 +1,5 @@
 """Screenshots in, moves out: render a game frame by frame, recognise, track."""
 from tests._qt import app  # noqa: F401  (offscreen Qt + scratch data folder; must be first)
-import os
 import sys
 import unittest
 from pathlib import Path

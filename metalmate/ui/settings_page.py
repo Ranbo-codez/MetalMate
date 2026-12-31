@@ -4,7 +4,7 @@ from __future__ import annotations
 from PySide6.QtCore import QRegularExpression, Qt, QTimer
 from PySide6.QtGui import QColor, QRegularExpressionValidator
 from PySide6.QtWidgets import (QColorDialog, QComboBox, QFileDialog, QGridLayout, QHBoxLayout, QLabel, QLineEdit,
-                               QListWidget, QListWidgetItem, QMessageBox, QPushButton, QScrollArea, QSlider, QVBoxLayout,
+                               QListWidget, QListWidgetItem, QPushButton, QScrollArea, QSlider, QVBoxLayout,
                                QWidget)
 
 from .. import __version__, macos, speech
@@ -12,7 +12,7 @@ from ..config import DATA_DIR
 from ..session import LiveSession
 from ..shortcuts import ACTIONS, DEFAULT_KEYS, MODES, global_hint, key_for
 from . import icons, theme
-from .controls import Card, SegmentedControl, SettingRow, ToggleSwitch, button, label
+from .controls import Card, SegmentedControl, SettingRow, ToggleSwitch, ask, button, label
 
 SECTIONS = [
     ("general", "General", "settings"),
@@ -649,9 +649,8 @@ class SettingsPage(QWidget):
             self.text_dir_label.setText(self._short_path(path))
 
     def _clear_snapshots(self) -> None:
-        if QMessageBox.question(self, "Delete screenshots",
-                                "Delete every stored board screenshot? Your games and moves are kept.") == \
-                QMessageBox.StandardButton.Yes:
+        if ask(self, "Delete screenshots",
+                                "Delete every stored board screenshot? Your games and moves are kept."):
             self.s.store.clear_snapshots()
             self._storage_usage()
             self.s.library_changed.emit()

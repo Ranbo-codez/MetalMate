@@ -82,11 +82,11 @@ def host_main() -> None:
     def handle(raw: bytes) -> None:
         try:
             msg = json.loads(raw)
-        except ValueError:
+            if msg["op"] == "quit":
+                os._exit(0)
+            apply_message(overlay, msg)
+        except (ValueError, KeyError, TypeError):  # one message that makes no sense mustn't stop the next
             return
-        if msg.get("op") == "quit":
-            os._exit(0)
-        apply_message(overlay, msg)
 
     pipe.line.connect(handle)
     pipe.closed.connect(lambda: os._exit(0))  # the main app went away
@@ -114,9 +114,12 @@ class OverlayClient:
     MAX_RESTARTS = 5
 
     def __init__(self) -> None:
+        # Automated tests with the real app: never draw anything over what the user is doing.
+        self._unseen = bool(os.environ.get("METALMATE_TEST_HIDDEN"))
         self._visible = False
         self._opacity = 1.0
         self._last: dict[str, dict] = {}
+        self._sent: dict[str, dict] = {}   # what the helper already shows, so nothing is sent twice
         self._local = None
         self._lock = threading.Lock()
         self._restarts = 0
@@ -148,7 +151,7 @@ class OverlayClient:
         with self._lock:
             msgs = [self._last[k] for k in ("board", "suggest", "outline") if k in self._last]
             msgs.append({"op": "opacity", "value": self._opacity})
-            msgs.append({"op": "show" if self._visible else "hide"})
+            msgs.append({"op": "show" if self._visible and not self._unseen else "hide"})
         return msgs
 
     def _restart(self) -> bool:
@@ -197,9 +200,13 @@ class OverlayClient:
         for msg in list(self._last.values()):
             apply_message(self._local, msg)
         self._local.setWindowOpacity(self._opacity)
-        self._local.setVisible(self._visible)
+        self._local.setVisible(self._visible and not self._unseen)
 
     def _send(self, msg: dict) -> None:
+        kind = {"clear": "suggest", "hide": "show"}.get(msg["op"], msg["op"])
+        if self._sent.get(kind) == msg:
+            return
+        self._sent[kind] = msg
         with self._lock:
             if msg["op"] in ("board", "suggest", "clear", "outline"):
                 self._last["suggest" if msg["op"] == "clear" else msg["op"]] = msg
@@ -249,7 +256,8 @@ class OverlayClient:
 
     def show(self) -> None:
         self._visible = True
-        self._send({"op": "show"})
+        if not self._unseen:
+            self._send({"op": "show"})
 
     def hide(self) -> None:
         self._visible = False

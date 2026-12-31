@@ -1,8 +1,6 @@
 """The guide key: hold to show, press to toggle, or always on."""
 from tests._qt import app  # noqa: F401  (offscreen Qt + scratch data folder; must be first)
-import os
 import sys
-import tempfile
 import unittest
 from pathlib import Path
 

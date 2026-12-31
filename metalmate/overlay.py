@@ -53,8 +53,8 @@ class ArrowOverlay(QWidget):
         super().showEvent(event)
         if not getattr(self, "_spaces_set", False):
             # Follow the board onto any desktop, including over full-screen apps.
-            from . import macos
-            self._spaces_set = macos.float_on_all_spaces(self)
+            from . import cocoa
+            self._spaces_set = cocoa.float_on_all_spaces(self)
 
     @property
     def left_margin(self) -> int:

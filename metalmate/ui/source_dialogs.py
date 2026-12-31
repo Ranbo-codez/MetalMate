@@ -9,7 +9,7 @@ from PySide6.QtWidgets import (
 )
 
 from .. import macos
-from ..vision import find_board, refine_grid
+from ..vision import find_board, is_blank, refine_grid
 from . import theme
 from .controls import label
 
@@ -89,8 +89,8 @@ class WindowPickerDialog(QDialog):
         allowed = macos.screen_capture_allowed()
         icons: dict[int, QPixmap] = {}
         for w in self._windows:
-            img = macos.capture_window(w.id) if allowed else None
-            if img is not None and float(img.std()) < 2:
+            img = macos.capture_window(w.id, small=True) if allowed else None
+            if img is not None and is_blank(img, 2.0):
                 img = None  # windows on other desktops often come back as an empty frame
             pix = _thumb(img, QSize(280, 170))
             if img is None:

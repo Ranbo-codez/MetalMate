@@ -6,7 +6,11 @@ in between, play continues in the same game from the newly read position. Every 
 position after it, so replay is exact across such gaps."""
 from __future__ import annotations
 
+import contextlib
+import functools
 import io
+import os
+import re
 import shutil
 import sqlite3
 import time
@@ -18,6 +22,10 @@ import numpy as np
 from PIL import Image
 
 from . import review
+from .files import backup_path, set_aside, write_atomic
+from .log import get_logger
+
+BACKUP_EVERY_S = 20 * 3600  # the library is copied at most this often (when MetalMate starts)
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS games(
@@ -166,15 +174,116 @@ class Replay:
     movers: dict[int, bool]                   # ply -> colour that played it
 
 
+def _saving(default=None):
+    """Marks a method that writes. Following the game matters more than recording it: when something
+    can't be saved (disk full, library locked by another program), that's reported once and play goes on."""
+    def wrap(fn):
+        @functools.wraps(fn)
+        def run(self, *args, **kwargs):
+            try:
+                out = fn(self, *args, **kwargs)
+            except (sqlite3.Error, OSError) as exc:
+                self._report(exc)
+                return default
+            self.in_trouble = False
+            return out
+        return run
+    return wrap
+
+
 class GameStore:
-    def __init__(self, db_path: Path, snapshot_dir: Path) -> None:
+    def __init__(self, db_path: Path, snapshot_dir: Path, on_trouble=None) -> None:
+        self.on_trouble = on_trouble    # called with a sentence for the user when saving fails
+        self.in_trouble = False
+        self.notes: list[str] = []      # what happened while opening the library, for the log...
+        self.opened_with = ""           # ...and what the user should know about it
         self.snapshot_dir = snapshot_dir
-        snapshot_dir.mkdir(parents=True, exist_ok=True)
-        self.db = sqlite3.connect(str(db_path))
-        self.db.row_factory = sqlite3.Row
-        self.db.executescript(SCHEMA)
-        self._migrate()
-        self.db.commit()
+        with contextlib.suppress(OSError):
+            snapshot_dir.mkdir(parents=True, exist_ok=True)
+        self.db = self._open(Path(db_path))
+
+    def _report(self, exc: Exception) -> None:
+        with contextlib.suppress(sqlite3.Error):
+            self.db.rollback()
+        if not self.in_trouble:
+            get_logger().error("can't write to the game library: %s: %s", type(exc).__name__, exc)
+            self.in_trouble = True
+            if self.on_trouble:
+                self.on_trouble("This game can't be saved right now (is the disk full?). Following it still works.")
+
+    # -------------------------------------------------------------- opening
+
+    def _open(self, path: Path) -> sqlite3.Connection:
+        """The library at `path`. A damaged one is put aside and yesterday's copy takes its place."""
+        try:
+            db = self._connect(path)
+            self._back_up(db, path)
+            return db
+        except sqlite3.DatabaseError as exc:
+            if isinstance(exc, sqlite3.OperationalError):  # locked, no access, disk full: the file itself is fine
+                self.notes.append(f"the game library can't be opened ({exc}); games won't be kept this time")
+                self.opened_with = ("Your game library can't be opened right now (is another program using it, or is "
+                                    "the disk full?). Your games are safe, but new ones won't be kept until you "
+                                    "restart MetalMate.")
+                return self._connect(Path(":memory:"))
+            problem = exc
+        kept = set_aside(path)
+        for extra in ("-wal", "-shm"):
+            with contextlib.suppress(OSError):
+                os.replace(f"{path}{extra}", f"{kept}{extra}")
+        backup = backup_path(path)
+        how = "started a new one"
+        self.opened_with = "Your game library was damaged, so MetalMate started a new one. The damaged file was kept."
+        if backup.exists():
+            shutil.copyfile(backup, path)
+            how = "went back to the last copy"
+            self.opened_with = ("Your game library was damaged, so MetalMate went back to its last good copy (at most a "
+                                "day older). The damaged file was kept.")
+        self.notes.append(f"the game library was damaged ({problem}); {how}; it's kept as {kept.name if kept else '-'}")
+        try:
+            return self._connect(path)
+        except sqlite3.DatabaseError:
+            set_aside(path)
+            return self._connect(path)
+
+    def _connect(self, path: Path) -> sqlite3.Connection:
+        self.db = db = sqlite3.connect(str(path), timeout=3)
+        try:
+            db.row_factory = sqlite3.Row
+            # Changes go to a journal first: quick to save, and a crash or power cut can't damage the library.
+            db.execute("PRAGMA journal_mode = WAL")
+            db.execute("PRAGMA synchronous = NORMAL")
+            if (state := db.execute("PRAGMA quick_check(1)").fetchone()[0]) != "ok":
+                raise sqlite3.DatabaseError(state)
+            db.executescript(SCHEMA)
+            self._migrate()
+            db.commit()
+            if str(path) != ":memory:":
+                with contextlib.suppress(OSError):
+                    os.chmod(path, 0o600)
+        except sqlite3.Error:
+            db.close()
+            raise
+        return db
+
+    def _back_up(self, db: sqlite3.Connection, path: Path) -> None:
+        backup = backup_path(path)
+        try:
+            if backup.exists() and time.time() - backup.stat().st_mtime < BACKUP_EVERY_S:
+                return
+            if not db.execute("SELECT 1 FROM games LIMIT 1").fetchone():
+                return  # nothing worth keeping; never replace a copy that has games with an empty one
+            half = backup.with_name(backup.name + ".half")
+            half.unlink(missing_ok=True)
+            copy = sqlite3.connect(str(half))
+            try:
+                db.backup(copy)
+            finally:
+                copy.close()
+            os.chmod(half, 0o600)
+            os.replace(half, backup)
+        except (sqlite3.Error, OSError) as exc:
+            self.notes.append(f"couldn't copy the game library: {exc}")
 
     def _migrate(self) -> None:
         for table, column, decl in MIGRATIONS:
@@ -187,6 +296,7 @@ class GameStore:
 
     # ------------------------------------------------------------ recording
 
+    @_saving(None)
     def create_game(self, source: str, my_color: str, start_fen: str, mid_game: bool,
                     opponent: str = "", window_title: str = "") -> int:
         cur = self.db.execute(
@@ -199,14 +309,21 @@ class GameStore:
         self.db.commit()
         return gid
 
-    def add_move(self, game_id: int, ply: int, move: chess.Move, san: str, fen_after: str, segment: int = 0) -> None:
-        self.db.execute(
+    @_saving()
+    def add_moves(self, game_id: int, first_ply: int, moves: list[tuple[chess.Move, str, str]], segment: int = 0) -> None:
+        """Record moves, as (move, SAN, FEN after it), from ply `first_ply` on: all of them or none."""
+        now = time.time()
+        self.db.executemany(
             "INSERT OR REPLACE INTO moves(game_id, ply, uci, san, fen, at, segment) VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (game_id, ply, move.uci(), san, fen_after, time.time(), segment))
+            [(game_id, first_ply + i, move.uci(), san, fen, now, segment) for i, (move, san, fen) in enumerate(moves)])
         self.db.execute("UPDATE games SET ply_count = MAX(ply_count, ?), ended_at = ? WHERE id = ?",
-                        (ply, time.time(), game_id))
+                        (first_ply + len(moves) - 1, now, game_id))
         self.db.commit()
 
+    def add_move(self, game_id: int, ply: int, move: chess.Move, san: str, fen_after: str, segment: int = 0) -> None:
+        self.add_moves(game_id, ply, [(move, san, fen_after)], segment)
+
+    @_saving()
     def replace_from(self, game_id: int, ply: int) -> None:
         """The moves from `ply` on were taken back and a different one was played: drop them, with their
         evaluations and screenshots. A result that came with them goes too, unless the user set it."""
@@ -221,6 +338,7 @@ class GameStore:
                         (game_id,))
         self.db.commit()
 
+    @_saving(None)
     def start_segment(self, game_id: int, start_ply: int, start_fen: str, reason: str = "gap") -> int:
         row = self.db.execute("SELECT COALESCE(MAX(segment), -1) FROM segments WHERE game_id = ?", (game_id,)).fetchone()
         seg = int(row[0]) + 1
@@ -229,6 +347,7 @@ class GameStore:
         self.db.commit()
         return seg
 
+    @_saving()
     def set_segment_start(self, game_id: int, segment: int, start_fen: str) -> None:
         """Correct a segment's starting position (e.g. the side to move turned out different)."""
         if segment == 0:
@@ -237,6 +356,7 @@ class GameStore:
                         (start_fen, game_id, segment))
         self.db.commit()
 
+    @_saving()
     def add_event(self, game_id: int, ply: int, kind: str, detail: str = "") -> None:
         self.db.execute("INSERT INTO events(game_id, ply, kind, detail, at) VALUES (?, ?, ?, ?, ?)",
                         (game_id, ply, kind, detail, time.time()))
@@ -246,6 +366,7 @@ class GameStore:
         return [(r["ply"], r["kind"], r["detail"]) for r in self.db.execute(
             "SELECT ply, kind, detail FROM events WHERE game_id = ? ORDER BY ply, id", (game_id,))]
 
+    @_saving()
     def set_eval(self, game_id: int, ply: int, cp: int | None, mate: int | None, best: str, depth: int,
                  engine: str = "") -> None:
         self.db.execute(
@@ -253,15 +374,18 @@ class GameStore:
             (game_id, ply, cp, mate, best, depth, engine))
         self.db.commit()
 
+    @_saving()
     def set_opening(self, game_id: int, name: str) -> None:
         self.db.execute("UPDATE games SET opening = ? WHERE id = ?", (name, game_id))
         self.db.commit()
 
+    @_saving()
     def finish_game(self, game_id: int, result: str, termination: str = "") -> None:
         self.db.execute("UPDATE games SET result = ?, termination = ?, ended_at = ? WHERE id = ?",
                         (result, termination, time.time(), game_id))
         self.db.commit()
 
+    @_saving()
     def set_result(self, game_id: int, result: str, termination: str = "Set by you") -> None:
         self.db.execute("UPDATE games SET result = ?, termination = ? WHERE id = ?", (result, termination, game_id))
         self.db.commit()
@@ -272,18 +396,22 @@ class GameStore:
             if g:
                 self.set_result(gid, result_for(outcome_name, g.my_color), "" if outcome_name == "unfinished" else "Set by you")
 
+    @_saving()
     def set_opponent(self, game_id: int, name: str) -> None:
         self.db.execute("UPDATE games SET opponent = ? WHERE id = ?", (name.strip(), game_id))
         self.db.commit()
 
+    @_saving()
     def set_notes(self, game_id: int, notes: str) -> None:
         self.db.execute("UPDATE games SET notes = ? WHERE id = ?", (notes, game_id))
         self.db.commit()
 
+    @_saving()
     def set_favorite(self, ids: list[int], on: bool) -> None:
         self.db.executemany("UPDATE games SET favorite = ? WHERE id = ?", [(int(on), i) for i in ids])
         self.db.commit()
 
+    @_saving()
     def delete_game(self, game_id: int, text_folder: Path | None = None) -> None:
         g = self.game(game_id)
         if g is not None and text_folder is not None:
@@ -309,6 +437,7 @@ class GameStore:
             "GROUP BY g.id ORDER BY g.name COLLATE NOCASE")
         return [{"id": r["id"], "name": r["name"], "color": r["color"], "count": r["n"]} for r in rows]
 
+    @_saving(None)
     def create_group(self, name: str, color: str | None = None) -> int:
         name = name.strip() or "Untitled"
         existing = self.db.execute("SELECT id FROM groups WHERE name = ?", (name,)).fetchone()
@@ -320,23 +449,34 @@ class GameStore:
         self.db.commit()
         return int(cur.lastrowid)
 
+    @_saving()
     def rename_group(self, group_id: int, name: str) -> None:
         self.db.execute("UPDATE groups SET name = ? WHERE id = ?", (name.strip(), group_id))
         self.db.commit()
 
+    @_saving()
     def delete_group(self, group_id: int) -> None:
         self.db.execute("DELETE FROM game_groups WHERE group_id = ?", (group_id,))
         self.db.execute("DELETE FROM groups WHERE id = ?", (group_id,))
         self.db.commit()
 
+    @_saving()
     def add_to_group(self, ids: list[int], group_id: int) -> None:
         self.db.executemany("INSERT OR IGNORE INTO game_groups(game_id, group_id) VALUES (?, ?)",
                             [(i, group_id) for i in ids])
         self.db.commit()
 
+    @_saving()
     def remove_from_group(self, ids: list[int], group_id: int) -> None:
         self.db.executemany("DELETE FROM game_groups WHERE game_id = ? AND group_id = ?", [(i, group_id) for i in ids])
         self.db.commit()
+
+    def groups_by_game(self) -> dict[int, list[dict]]:
+        out: dict[int, list[dict]] = {}
+        for r in self.db.execute("SELECT gg.game_id, g.id, g.name, g.color FROM groups g JOIN game_groups gg "
+                                 "ON gg.group_id = g.id ORDER BY g.name COLLATE NOCASE"):
+            out.setdefault(r["game_id"], []).append({"id": r["id"], "name": r["name"], "color": r["color"]})
+        return out
 
     def groups_of(self, game_id: int) -> list[dict]:
         rows = self.db.execute("SELECT g.id, g.name, g.color FROM groups g JOIN game_groups gg ON gg.group_id = g.id "
@@ -345,6 +485,7 @@ class GameStore:
 
     # ----------------------------------------------------------- snapshots
 
+    @_saving(None)
     def add_snapshot(self, game_id: int, ply: int, img: np.ndarray, px: int, quality: int) -> Path:
         folder = self.snapshot_dir / str(game_id)
         folder.mkdir(parents=True, exist_ok=True)
@@ -353,7 +494,7 @@ class GameStore:
         pil.thumbnail((px, px), Image.LANCZOS)
         buf = io.BytesIO()
         pil.save(buf, "JPEG", quality=quality, optimize=True)
-        path.write_bytes(buf.getvalue())
+        write_atomic(path, buf.getvalue())
         self.db.execute("DELETE FROM snapshots WHERE game_id = ? AND ply = ?", (game_id, ply))
         self.db.execute("INSERT INTO snapshots(game_id, ply, path, bytes, at) VALUES (?, ?, ?, ?, ?)",
                         (game_id, ply, str(path), len(buf.getvalue()), time.time()))
@@ -370,6 +511,7 @@ class GameStore:
     def snapshot_count(self) -> int:
         return int(self.db.execute("SELECT COUNT(*) FROM snapshots").fetchone()[0])
 
+    @_saving(0)
     def enforce_cap(self, cap_mb: int) -> int:
         """Delete the oldest screenshots until under the cap. Returns how many were removed."""
         removed = 0
@@ -385,6 +527,7 @@ class GameStore:
             self.db.commit()
         return removed
 
+    @_saving()
     def clear_snapshots(self) -> None:
         shutil.rmtree(self.snapshot_dir, ignore_errors=True)
         self.snapshot_dir.mkdir(parents=True, exist_ok=True)
@@ -406,8 +549,9 @@ class GameStore:
             args.append(group_id)
         q += " WHERE ply_count > 0"
         if search:
-            q += " AND (opening LIKE ? OR source LIKE ? OR notes LIKE ? OR opponent LIKE ?)"
-            args += [f"%{search}%"] * 4
+            q += "".join(f" {how} {col} LIKE ? ESCAPE '\\'" for how, col in (
+                ("AND (", "opening"), ("OR", "source"), ("OR", "notes"), ("OR", "opponent"))) + ")"
+            args += ["%" + re.sub(r"([\\%_])", r"\\\1", search) + "%"] * 4
         if favorites:
             q += " AND favorite = 1"
         if color in ("white", "black"):
@@ -419,6 +563,11 @@ class GameStore:
         if outcome_filter != "all":
             rows = [g for g in rows if g.outcome == outcome_filter]
         return rows
+
+    def count(self, favorites: bool = False) -> int:
+        """How many recorded games (or favourites) there are."""
+        return int(self.db.execute("SELECT COUNT(*) FROM games WHERE ply_count > 0"
+                                   + (" AND favorite = 1" if favorites else "")).fetchone()[0])
 
     def opponents(self) -> list[str]:
         return [r[0] for r in self.db.execute(
@@ -452,6 +601,11 @@ class GameStore:
             if v is not None:
                 out[r["ply"]] = v
         return out
+
+    def eval_state(self) -> dict[int, tuple]:
+        """Something about each game's evaluations that changes whenever they do."""
+        return {r[0]: tuple(r)[1:] for r in self.db.execute(
+            "SELECT game_id, COUNT(*), TOTAL(cp), TOTAL(mate), TOTAL(depth) FROM evals GROUP BY game_id")}
 
     def eval_engines(self, game_id: int) -> dict[int, str]:
         return {r["ply"]: r["engine"] for r in self.db.execute(
@@ -524,10 +678,10 @@ class GameStore:
                 game.comment = "MetalMate lost sight of the board; play continued from this position."
             node = game
             for ply in range(first, last + 1):
-                move = replay.moves[ply - 1][0]
-                if move not in node.board().legal_moves:
+                move, san = replay.moves[ply - 1]
+                if not replay.before[ply - 1].is_legal(move):
                     break
-                node = node.add_variation(move)
+                node = node.add_variation(move, san=san)
                 if ply in marks:
                     node.nags.add(nags[marks[ply]])
                 notes = list(events.get(ply, []))
@@ -553,9 +707,8 @@ class GameStore:
         g = self.game(game_id)
         if g is None:
             return None
-        folder.mkdir(parents=True, exist_ok=True)
         path = self.text_path(g, folder, ext)
-        path.write_text(self.pgn(game_id) + "\n")
+        write_atomic(path, self.pgn(game_id) + "\n", mode=0o644)
         # The opponent's name may have changed the file name. The number alone doesn't make a file this
         # game's: a library that was reset counts from 1 again, next to the files of earlier games.
         for old in folder.glob(f"{self._text_stamp(g)} * #{g.id}.{ext}"):

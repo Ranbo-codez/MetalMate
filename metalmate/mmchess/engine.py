@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import dataclasses
 import queue
+import re
 import subprocess
 import threading
 import time
@@ -15,6 +16,10 @@ from typing import Any, Callable, Optional, Union
 from .core import BLACK, WHITE, Board, Color, Move
 
 MANAGED_OPTIONS = ("uci_chess960", "uci_variant", "multipv", "ponder")
+ENGINE_GRACE = 10.0  # an engine this many seconds over its thinking time isn't going to answer
+MAX_LINE = 1 << 16   # nothing an engine says is longer; more means it isn't one (or it's broken)
+MAX_WAITING = 20_000  # lines nobody has read yet
+_MULTIPV = re.compile(r" multipv (\d{1,3}) ")
 
 
 class EngineError(RuntimeError):
@@ -175,6 +180,23 @@ def _format_value(value: Any) -> str:
     return str(value)
 
 
+def _end(process: subprocess.Popen, wait: float) -> None:
+    """Make sure a process is gone (it gets `wait` seconds to leave by itself) and free its pipes."""
+    try:
+        process.wait(timeout=wait)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        try:
+            process.wait(timeout=2)
+        except subprocess.TimeoutExpired:  # stuck in the kernel: nothing more anyone can do
+            pass
+    for pipe in (process.stdin, process.stdout):
+        try:
+            pipe.close()
+        except (OSError, ValueError):  # what was still waiting to be sent
+            pass
+
+
 class SimpleEngine:
     """A UCI engine running in a subprocess."""
 
@@ -194,17 +216,20 @@ class SimpleEngine:
     def popen_uci(cls, command: Union[str, list[str]], *, timeout: Optional[float] = 10.0, **popen_args) -> "SimpleEngine":
         args = [command] if isinstance(command, str) else list(command)
         process = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                                   text=True, bufsize=1, **popen_args)
+                                   text=True, encoding="utf-8", errors="replace", bufsize=1, **popen_args)
         try:
             return cls(process, timeout)
         except BaseException:
-            process.kill()
+            _end(process, wait=0)
             raise
 
     # ---- low level
     def _read(self) -> None:
         try:
-            for line in self._process.stdout:
+            while line := self._process.stdout.readline(MAX_LINE):
+                if self._lines.qsize() > MAX_WAITING:  # a program that floods us would fill the memory
+                    self._process.kill()
+                    break
                 self._lines.put(line.rstrip("\r\n"))
         except (OSError, ValueError):
             pass
@@ -306,36 +331,54 @@ class SimpleEngine:
         Safe from any thread, and harmless when nothing is running (blank lines are ignored)."""
         self._lines.put("")
 
-    def _search(self, board: Board, limit: Limit, multipv: int,
-                stop: Optional[Callable[[], bool]] = None) -> tuple[list[dict], Optional[str], Optional[str]]:
+    def _search(self, board: Board, limit: Limit, multipv: int, stop: Optional[Callable[[], bool]] = None,
+                progress: Optional[Callable[[list[dict]], None]] = None, look_after: float = 0.15,
+                ) -> tuple[list[dict], Optional[str], Optional[str]]:
         self._set_multipv(multipv)
         self._go(board, limit)
-        expected = limit.time if limit.time is not None else None
-        deadline = None if expected is None else time.monotonic() + expected + 30.0
-        lines: dict[int, dict] = {}
+        began = time.monotonic()
+        deadline = None if limit.time is None else began + limit.time + ENGINE_GRACE
+        # An engine prints dozens of lines per second and only the last ones count, so they're kept as
+        # text and read when they're needed.
+        latest: dict[int, str] = {}
+        whole = multipv if "MultiPV" in self.options else 1
+        next_look, shown = began + look_after, None
         stopping = False
+
+        def read() -> list[dict]:
+            infos = [parse_info(latest[k], board) for k in sorted(latest)]
+            return [i for i in infos if "pv" in i or "score" in i]
+
         while True:
             if stop is not None and not stopping and stop():
                 # The engine still answers with a bestmove; one that ignores "stop" just takes its full time.
                 self._send("stop")
                 stopping = True
             line = self._next_line(deadline)
-            if line.startswith("info"):
-                info = parse_info(line, board)
-                if "pv" in info or "score" in info:
-                    k = info.get("multipv", 1)
-                    lines[k] = {**lines.get(k, {}), **info}
+            if line.startswith("info") and " pv " in line and " score " in line:
+                m = _MULTIPV.search(line)
+                k = int(m[1]) if m else 1
+                latest[k] = line
+                now = time.monotonic()
+                if progress and not stopping and now >= next_look and k >= min(whole, len(latest)):
+                    next_look = now + look_after
+                    moves = [text.split(" pv ", 1)[1].split(None, 1)[0] for _, text in sorted(latest.items())]
+                    if moves != shown:  # same arrows as before: nothing to show
+                        shown = moves
+                        progress(read())
             elif line.startswith("bestmove"):
                 parts = line.split()
                 best = parts[1] if len(parts) > 1 else None
                 ponder = parts[3] if len(parts) > 3 and parts[2] == "ponder" else None
-                return [lines[k] for k in sorted(lines)], best, ponder
+                return read(), best, ponder
 
     def analyse(self, board: Board, limit: Limit, *, multipv: Optional[int] = None,
-                stop: Optional[Callable[[], bool]] = None, **_ignored):
+                stop: Optional[Callable[[], bool]] = None,
+                progress: Optional[Callable[[list[dict]], None]] = None, look_after: float = 0.15, **_ignored):
         """The engine's final view of the position: one info dict, or a list of them with `multipv`.
-        Once `stop()` is true (see `wake`), the search ends early with what it has found so far."""
-        infos, _, _ = self._search(board, limit, max(1, multipv or 1), stop)
+        Once `stop()` is true (see `wake`), the search ends early with what it has found so far.
+        `progress(infos)` gets the view so far shortly after the start and whenever the moves change."""
+        infos, _, _ = self._search(board, limit, max(1, multipv or 1), stop, progress, look_after)
         if multipv is None:
             return infos[0] if infos else {}
         return infos[:multipv]
@@ -367,11 +410,8 @@ class SimpleEngine:
             self._send("quit")
         except EngineError:
             pass
-        try:
-            self._process.wait(timeout=2)
-        except subprocess.TimeoutExpired:
-            self._process.kill()
-            self._process.wait(timeout=2)
+        _end(self._process, wait=2)
+        self._reader.join(timeout=1)
 
     def close(self) -> None:
         self.quit()
@@ -388,6 +428,13 @@ class SimpleEngine:
                 self._process.kill()
         except Exception:
             pass
+
+
+def _whole(words: Optional[list[str]]) -> Optional[int]:
+    try:
+        return int(" ".join(words)) if words else None
+    except ValueError:
+        return None
 
 
 def _parse_option(line: str) -> Optional[Option]:
@@ -413,8 +460,7 @@ def _parse_option(line: str) -> Optional[Option]:
     if not name or not kind:
         return None
     default: Any = " ".join(fields["default"]) if "default" in fields else None
-    lo = int(" ".join(fields["min"])) if fields.get("min") else None
-    hi = int(" ".join(fields["max"])) if fields.get("max") else None
+    lo, hi = _whole(fields.get("min")), _whole(fields.get("max"))
     if kind == "check" and default is not None:
         default = default.lower() == "true"
     elif kind == "spin" and default not in (None, ""):

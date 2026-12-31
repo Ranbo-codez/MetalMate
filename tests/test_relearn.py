@@ -2,7 +2,7 @@
 on the page while MetalMate still used the old spot) made every piece unreadable afterwards. Learning
 now refuses such screenshots, finds the board again first, and a known board that can't be read but
 shows the starting position is learned again by itself."""
-from tests._qt import app  # noqa: F401  (offscreen Qt + scratch data folder; must be first)
+from tests._qt import app, fake_window  # noqa: F401  (offscreen Qt + scratch data folder; must be first)
 import sys
 import time
 import unittest
@@ -55,17 +55,7 @@ class RelearnTest(unittest.TestCase):
         self.addCleanup(self.s.shutdown)
         self.window = page(chess.Board())
         info = macos.WindowInfo(7, 1, "Safari", "Play vs Computer", 0, 0, 800, 700, True)
-
-        def capture(window_id, rect=None):
-            if rect is None:
-                return self.window.copy()
-            x, y, w, h = (int(round(v)) for v in rect)
-            return self.window[y:y + h, x:x + w].copy()
-
-        for name, value in (("window_info", lambda wid: info), ("capture_window", capture)):
-            p = mock.patch.object(macos, name, value)
-            p.start()
-            self.addCleanup(p.stop)
+        fake_window(self, lambda: info, lambda: self.window)
 
     def watch(self, rel):
         self.s.source = Source("window", list(rel), app="Safari", title="Play vs Computer", window_id=7, pid=1,
@@ -79,7 +69,7 @@ class RelearnTest(unittest.TestCase):
     def look(self, times: int = 2) -> None:
         """What the live loop does: a look every half second or so (boards are learned once still)."""
         for _ in range(times):
-            self.s._process(self.frame())
+            self.s._process(self.s._board_camera.window(7, tuple(self.s.source.rel)))
             time.sleep(0.22)
 
     def test_learns_from_the_real_board_when_the_old_spot_is_off(self):

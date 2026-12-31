@@ -6,11 +6,12 @@ from pathlib import Path
 from unittest import mock
 
 from metalmate import mmchess as chess
-from PySide6.QtWidgets import QApplication, QMessageBox
+from PySide6.QtWidgets import QApplication
 
 from metalmate import catalog
 from metalmate.config import Settings
 from metalmate.session import LiveSession
+from metalmate.ui import games_page
 from metalmate.ui.engines_page import ProfileDialog
 from metalmate.ui.main_window import MainWindow
 from metalmate.ui.onboarding import Onboarding
@@ -131,7 +132,7 @@ class UITest(unittest.TestCase):
             extra.append(gid)
         g = self.w.games
         g.reload()
-        with mock.patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes):
+        with mock.patch.object(games_page, "ask", return_value=True):
             g._delete(extra)
         self.assertIsNone(store.game(extra[0]))
         self.assertIsNone(store.game(extra[1]))
@@ -141,7 +142,7 @@ class UITest(unittest.TestCase):
         g, store = self.w.games, self.s.store
         self.s.game_id, self.s.history = self.ids[0], ["e4"]
         try:
-            with mock.patch.object(QMessageBox, "information") as told:
+            with mock.patch.object(games_page, "tell") as told:
                 g._delete([self.ids[0]])
             told.assert_called_once()
             self.assertIsNotNone(store.game(self.ids[0]))

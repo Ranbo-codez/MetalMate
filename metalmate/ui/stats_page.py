@@ -12,7 +12,7 @@ from ..review import MARK_COLORS
 from ..session import LiveSession
 from . import theme
 from .charts import Donut, Heatmap, HBars, Histogram, LineChart, StackedBars, WDLBar, fmt_pct
-from .controls import Card, EmptyState, SegmentedControl, button, clear_layout, label
+from .controls import Card, EmptyState, SegmentedControl, button, clear_layout, label, plain
 
 PERIODS = [("7 days", 7), ("30 days", 30), ("90 days", 90), ("All time", None)]
 COLORS = [("Both", None), ("White", "white"), ("Black", "black")]
@@ -73,7 +73,7 @@ class Table(QWidget):
                     self.grid.addWidget(cell, r, c)
                     continue
                 text, color = (cell if isinstance(cell, tuple) else (cell, None))
-                lab = QLabel(str(text))
+                lab = plain(QLabel(str(text)))
                 if color:
                     lab.setStyleSheet(f"color: {color};")
                 if c:
@@ -351,7 +351,7 @@ class StatsPage(QWidget):
         self._fill_scope()
         d = stats.compute(self.s.store, self.period, self.color, self.group, self.opponent)
         n = d["games"]
-        if not len(self.s.store.list_games()):
+        if not self.s.store.count():
             self.stack.setCurrentIndex(0)
             self.subtitle.setText("")
             return

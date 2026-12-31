@@ -13,6 +13,7 @@ from PySide6.QtGui import QColor, QPainter
 from PySide6.QtWidgets import QApplication, QComboBox, QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget
 
 from .config import Settings, find_stockfish
+from .engines import start_engine
 from .macos import PRACTICE_TITLE
 from .render import THEMES, BoardRenderer
 
@@ -138,7 +139,7 @@ class PracticeWindow(QWidget):
     def _stockfish_move(self) -> chess.Move | None:
         try:
             if self._engine is None:
-                self._engine = chess.engine.SimpleEngine.popen_uci(self._engine_path, timeout=10)
+                self._engine = start_engine([self._engine_path], timeout=10)
                 if "Skill Level" in self._engine.options:
                     self._engine.configure({"Skill Level": 2})
             return self._engine.play(self.board, chess.engine.Limit(time=0.05)).move

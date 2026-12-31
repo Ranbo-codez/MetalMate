@@ -14,7 +14,7 @@ from ..session import OPPONENT_COLOR, OTHER_COLORS, LiveSession, Source, color_n
 from ..shortcuts import global_hint, key_for
 from . import icons, theme
 from .controls import (BoardPanel, Card, Chip, EvalGraph, MoveList, StatusDot, button, clear_layout, icon_button,
-                       label, restyle)
+                       label, menu_text, restyle, tip)
 
 
 class LivePage(QWidget):
@@ -198,20 +198,20 @@ class LivePage(QWidget):
             self.source_btn.setIcon(icons.icon("window", size=18))
         else:
             name = src.name if len(src.name) < 26 else src.name[:24] + "…"
-            self.source_btn.setText(f"{name}  ▾")
+            self.source_btn.setText(f"{menu_text(name)}  ▾")
             pix = self._icon(src.pid) if src.kind == "window" else QPixmap()
             self.source_btn.setIcon(pix if not pix.isNull() else icons.icon("crop" if src.kind == "screen" else "window"))
             meta = self.s.profiles.get(src.profile_id)
-            self.source_btn.setToolTip(f"{src.label}\n{src.size_text} · "
-                                       + (f"board profile “{meta.name}”" if meta else "board not learned yet"))
+            self.source_btn.setToolTip(tip(f"{src.label}\n{src.size_text} · "
+                                           + (f"board profile “{meta.name}”" if meta else "board not learned yet")))
         self.refresh_setup()
         self.refresh_placeholder()
 
     def refresh_engine(self) -> None:
         prof = self.s.engine_profile
-        self.engine_btn.setText((prof.name if prof else "No engine") + "  ▾")
+        self.engine_btn.setText((menu_text(prof.name) if prof else "No engine") + "  ▾")
         ok = self.s.engine_ok
-        self.engine_btn.setToolTip(self.s.engine_text)
+        self.engine_btn.setToolTip(tip(self.s.engine_text))
         self.engine_chip.setText(self.s.engine_name or (prof.name.split(" · ")[0] if prof else "no engine"))
         self.engine_chip.set_style(theme.DANGER if ok is False else theme.TEXT_2,
                                    "#2a1517" if ok is False else theme.SURFACE_2)
@@ -228,7 +228,7 @@ class LivePage(QWidget):
             m.addSeparator()
             m.addAction("Recent").setEnabled(False)
             for r in recents[:6]:
-                a = m.addAction(r.label if len(r.label) < 60 else r.label[:58] + "…",
+                a = m.addAction(menu_text(r.label if len(r.label) < 60 else r.label[:58] + "…"),
                                 lambda r=r: self.s.set_source(r))
                 a.setCheckable(True)
                 a.setChecked(bool(self.s.source and self.s.source.same_place(r)))
@@ -244,9 +244,9 @@ class LivePage(QWidget):
             profs = by_engine.get(eng.id, [])
             if not profs:
                 continue
-            m.addAction(eng.uci_name or eng.name).setEnabled(False)
+            m.addAction(menu_text(eng.uci_name or eng.name)).setEnabled(False)
             for prof in profs:
-                a = m.addAction(f"   {prof.name}" + (f"  ·  {prof.think_time:g}s" if prof.think_time else ""),
+                a = m.addAction(f"   {menu_text(prof.name)}" + (f"  ·  {prof.think_time:g}s" if prof.think_time else ""),
                                 lambda pid=prof.id: self.s.set_engine_profile(pid))
                 a.setCheckable(True)
                 a.setChecked(prof.id == current)

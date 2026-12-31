@@ -7,7 +7,7 @@ import threading
 from PySide6.QtCore import QObject, Qt, QUrl, Signal
 from PySide6.QtGui import QDesktopServices, QFont
 from PySide6.QtWidgets import (QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox, QFileDialog, QFormLayout,
-                               QGridLayout, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QMenu, QMessageBox,
+                               QGridLayout, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QMenu,
                                QPlainTextEdit, QProgressBar, QScrollArea, QSpinBox, QStackedWidget, QVBoxLayout,
                                QWidget)
 
@@ -16,8 +16,8 @@ from ..config import ENGINES_DIR
 from ..engines import EngineInfo, EngineProfile, InstallJob, ProbeError, probe
 from ..session import LiveSession
 from . import icons, theme
-from .controls import (Card, Chip, EmptyState, SegmentedControl, ToggleSwitch, button, clear_layout, icon_button,
-                       label)
+from .controls import (Card, Chip, EmptyState, SegmentedControl, ToggleSwitch, ask, button, clear_layout, icon_button,
+                       label, plain, tell)
 
 TOP_ELO = max(e.elo or 0 for e in catalog.CATALOG)
 
@@ -25,16 +25,16 @@ TOP_ELO = max(e.elo or 0 for e in catalog.CATALOG)
 class _ProbeJob(QObject):
     done = Signal(object, str)  # info dict or None, error
 
-    def __init__(self, command: list) -> None:
+    def __init__(self, command: list, free: bool = False) -> None:
         super().__init__()
-        self.command = command
+        self.command, self.free = command, free
 
     def start(self) -> None:
         threading.Thread(target=self._run, daemon=True).start()
 
     def _run(self) -> None:
         try:
-            self.done.emit(probe(self.command), "")
+            self.done.emit(probe(self.command, free=self.free), "")
         except ProbeError as exc:
             self.done.emit(None, str(exc))
 
@@ -144,7 +144,7 @@ class ProfileDialog(QDialog):
     def _save(self) -> None:
         engine_id = self.engine.currentData()
         if not engine_id:
-            QMessageBox.warning(self, "No engine", "Add an engine first.")
+            tell(self, "No engine", "Add an engine first.", warning=True)
             return
         info = self.s.engines.engine(engine_id)
         name = self.name.text().strip() or f"{info.name} · {self.think.value():g}s"
@@ -168,7 +168,7 @@ class EngineCard(Card):
         s = page.s
         head = QHBoxLayout()
         head.setSpacing(12)
-        mark = QLabel(info.name[:1].upper())
+        mark = plain(QLabel(info.name[:1].upper()))
         mark.setFixedSize(38, 38)
         mark.setAlignment(Qt.AlignmentFlag.AlignCenter)
         mark.setStyleSheet(f"background: {theme.SURFACE_2}; border-radius: 10px; color: {theme.ACCENT}; "
@@ -178,7 +178,7 @@ class EngineCard(Card):
         text.setSpacing(2)
         title = QHBoxLayout()
         title.setSpacing(8)
-        name = QLabel(info.name)
+        name = plain(QLabel(info.name))
         name.setFont(theme.font(15, QFont.Weight.DemiBold))
         title.addWidget(name)
         if not info.available:
@@ -205,6 +205,9 @@ class EngineCard(Card):
         m.addAction(icons.icon("edit"), "Rename…", lambda: page.rename_engine(info))
         m.addAction(icons.icon("refresh"), "Test engine", lambda: page.test_engine(info))
         m.addAction(icons.icon("external"), "Show in Finder", lambda: page.reveal(info))
+        a = m.addAction("Allow network and files", lambda: page.set_free(info, not info.free))
+        a.setCheckable(True)
+        a.setChecked(info.free)
         m.addSeparator()
         m.addAction(icons.icon("trash", theme.DANGER), "Remove engine…", lambda: page.remove_engine(info))
         more.setMenu(m)
@@ -224,7 +227,7 @@ class EngineCard(Card):
             r.setSpacing(8)
             col = QVBoxLayout()
             col.setSpacing(1)
-            n = QLabel(p.name)
+            n = plain(QLabel(p.name))
             n.setFont(theme.font(13, QFont.Weight.DemiBold))
             col.addWidget(n)
             col.addWidget(label(_profile_summary(p), "faint"))
@@ -481,8 +484,7 @@ class EnginesPage(QWidget):
         dlg = ProfileDialog(self, self.s, None, engine_id)
         if dlg.exec() and dlg.profile:
             self.s.engines_edited()
-            if QMessageBox.question(self, "Use it now?", f"Switch to “{dlg.profile.name}” now?") == \
-                    QMessageBox.StandardButton.Yes:
+            if ask(self, "Use it now?", f"Switch to “{dlg.profile.name}” now?"):
                 self.s.set_engine_profile(dlg.profile.id)
 
     def edit_profile(self, prof: EngineProfile) -> None:
@@ -495,8 +497,7 @@ class EnginesPage(QWidget):
         self.s.engines_edited()
 
     def delete_profile(self, prof: EngineProfile) -> None:
-        if QMessageBox.question(self, "Delete profile", f"Delete the profile “{prof.name}”?") == \
-                QMessageBox.StandardButton.Yes:
+        if ask(self, "Delete profile", f"Delete the profile “{prof.name}”?"):
             self.s.engines.delete_profile(prof.id)
             self.s.engines_edited()
 
@@ -508,9 +509,8 @@ class EnginesPage(QWidget):
 
     def remove_engine(self, info: EngineInfo) -> None:
         extra = " Its downloaded files are deleted too." if info.source == "download" else ""
-        if QMessageBox.question(self, "Remove engine",
-                                f"Remove {info.name} and its profiles from MetalMate?{extra}") != \
-                QMessageBox.StandardButton.Yes:
+        if not ask(self, "Remove engine",
+                                f"Remove {info.name} and its profiles from MetalMate?{extra}"):
             return
         self.s.engines.remove_engine(info.id, ENGINES_DIR)
         self.s.engines_edited()
@@ -521,12 +521,22 @@ class EnginesPage(QWidget):
         macos.reveal_in_finder(info.path)
 
     def test_engine(self, info: EngineInfo) -> None:
-        self._run_probe(info.command, lambda res, err: QMessageBox.information(
+        self._run_probe(info, lambda res, err: tell(
             self, info.name, f"✓  {res['name'] or info.name} works." if res else f"Problem: {err}"))
 
-    def _run_probe(self, command: list, then) -> None:
+    def set_free(self, info: EngineInfo, free: bool) -> None:
+        if free and not ask(self, f"Let {info.name} use the network and change files?",
+                            "Engines normally run locked in: they can think, but not go online, change files or see "
+                            "your screen. Only a few need more, for example one that thinks on another computer. "
+                            "Allow this only for an engine you trust."):
+            self.reload()
+            return
+        self.s.engines.set_free(info.id, free)
+        self.s.engines_edited()
+
+    def _run_probe(self, engine: EngineInfo | list, then) -> None:
         self.probe_status.setText("Checking the engine…")
-        job = _ProbeJob(command)
+        job = _ProbeJob(engine.command, engine.free) if isinstance(engine, EngineInfo) else _ProbeJob(engine)
         self._probe = job
 
         def done(res, err):
@@ -542,14 +552,14 @@ class EnginesPage(QWidget):
         if not path:
             return
         if not os.access(path, os.X_OK):
-            QMessageBox.warning(self, "Not a program",
+            tell(self, "Not a program",
                                 "That file isn't executable. Pick the engine program itself (not a zip or folder). "
-                                "If you downloaded it, you may need to unzip it first.")
+                                "If you downloaded it, you may need to unzip it first.", warning=True)
             return
 
         def done(res, err):
             if not res:
-                QMessageBox.warning(self, "Couldn't add engine", err)
+                tell(self, "Couldn't add engine", err, warning=True)
                 return
             name = (res["name"] or os.path.basename(path)).split(" ")[0] or os.path.basename(path)
             info = self.s.engines.add_engine(name, [path], "custom", uci_name=res["name"], author=res["author"])

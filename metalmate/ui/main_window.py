@@ -14,13 +14,14 @@ from PySide6.QtWidgets import (QAbstractButton, QAbstractItemView, QAbstractSlid
 
 from .. import __version__, macos
 from ..config import APP_NAME, find_stockfish
+from ..log import log_error
 from ..overlay import RegionPicker
 from ..session import LiveSession, Source
 from ..shortcuts import ACTIONS, MODES, key_for
-from ..vision import find_board, refine_grid
+from ..vision import find_board, is_blank, refine_grid
 from . import icons, theme
 from .boards_page import BoardsPage
-from .controls import StatusDot, Toast, button, label
+from .controls import StatusDot, Toast, button, label, tell
 from .engines_page import EnginesPage
 from .games_page import GamesPage
 from .live_page import LivePage
@@ -205,6 +206,7 @@ class MainWindow(QMainWindow):
         session.engines_changed.connect(self._side_status)
         session.status_changed.connect(lambda *_: self._side_status())
         session.source_changed.connect(self._side_status)
+        session.notice.connect(lambda text: self._toast.show_message(text, 8000))
         app = QApplication.instance()
         app.applicationStateChanged.connect(self._app_state)
         app.installEventFilter(self)  # ⌘Q vs closing the window, and dragging by the title bar strip
@@ -407,7 +409,7 @@ class MainWindow(QMainWindow):
         if info is None:
             return
         img = macos.capture_window(info.id)
-        if img is not None and float(img.std()) < 2:
+        if img is not None and is_blank(img, 2.0):
             img = None
         if img is None:
             if not macos.screen_capture_allowed():
@@ -598,9 +600,9 @@ class MainWindow(QMainWindow):
             if on_done:
                 on_done(report)
             elif report.passed:
-                QMessageBox.information(self, "Everything works", report.text())
+                tell(self, "Everything works", report.text())
             else:
-                QMessageBox.warning(self, "Something needs attention", report.text())
+                tell(self, "Something needs attention", report.text(), warning=True)
 
         self._self_test.finished.connect(done)
         self._self_test.start()
@@ -608,7 +610,7 @@ class MainWindow(QMainWindow):
     def debug_snapshot(self) -> None:
         path = self.s.save_debug_snapshot()
         if path is None:
-            QMessageBox.information(self, "Nothing captured yet", "Start watching first.")
+            tell(self, "Nothing captured yet", "Start watching first.")
         else:
             macos.reveal_in_finder(str(path.parent))
 
@@ -681,20 +683,23 @@ class MainWindow(QMainWindow):
         """Every quit path ends here (⌘Q, menu bar, closing the window, logout). Games and settings
         are saved as they change, so after stopping the engine we end the process directly:
         letting Cocoa/Python tear down PySide6 objects at exit can crash."""
-        self.shutdown()
-        sys.stdout.flush()
-        sys.stderr.flush()
-        os._exit(0)
+        try:
+            self.shutdown()
+        finally:  # whatever happened, quitting quits
+            os._exit(0)
 
     def shutdown(self) -> None:
         if self._shut_down:
             return
         self._shut_down = True
-        self.hotkeys.clear()
-        self.games.flush()
-        self.engines_page.shutdown()
+        steps = [("the shortcuts", self.hotkeys.clear), ("your notes", self.games.flush),
+                 ("the downloads", self.engines_page.shutdown)]
         if self.tray is not None:
-            self.tray.hide()
+            steps.append(("the menu bar icon", self.tray.hide))
         if self._practice is not None:
-            self._practice.close()
-        self.s.shutdown()
+            steps.append(("the practice board", self._practice.close))
+        for what, step in [*steps, ("the session", self.s.shutdown)]:
+            try:
+                step()
+            except Exception as exc:
+                log_error(f"closing {what}", exc)

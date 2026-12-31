@@ -121,6 +121,11 @@ packages, downloaded directly (Homebrew itself isn't needed):
 | Leela Chess Zero 0.32 | 3696 | Neural network · MCTS |
 | GNU Chess 6.3 | 2833 | Classical alpha-beta |
 
+Engines are other people's programs, so MetalMate runs them **locked in** with macOS's own sandbox: they can read
+their files and think, but not go online, change your files, open anything or look at your screen. The few that need
+more (say, one that thinks on another computer) can be allowed the network and files in their ⋯ menu. Downloads only
+come from GitHub's and Homebrew's servers, over HTTPS, and are checked against the checksum published there.
+
 Ratings are engine-vs-engine on fixed hardware ([CCRL](https://computerchess.org.uk/ccrl/404/), October 2026) and
 aren't comparable with human ratings. Engines are separate programs under their own licences; MetalMate doesn't
 bundle any.
@@ -128,7 +133,9 @@ bundle any.
 ## How it works
 
 1. **Capture.** At each interval MetalMate grabs only the chosen window with `CGWindowListCreateImage`, even when it
-   sits behind other windows. It looks more often while waiting for the opponent's move.
+   sits behind other windows. It looks more often while waiting for the opponent's move, and at once when you
+   switch desktops. A picture that hasn't changed since the last look isn't read again, so watching costs almost no
+   processor time.
 2. **Find the board.** The board is located by its 8×8 grid of alternating squares and found again automatically
    if the window moves or resizes.
 3. **Recognise pieces.** Calibration on the starting position learns each square colour and every piece's
@@ -136,8 +143,8 @@ bundle any.
 4. **Follow the game.** A new position must be seen in two screenshots before it counts, so a piece caught
    mid-slide is never taken for a move. Positions are then matched against legal continuations, including several
    missed moves. If MetalMate isn't sure of the position, it clears the arrows instead of showing outdated ones.
-5. **Ask the engine.** The position goes to the selected UCI engine profile; results flow to the Live page, the
-   arrows and the voice.
+5. **Ask the engine.** The position goes to the selected UCI engine profile. The first arrows appear after a short
+   look and are updated if the engine changes its mind; the voice and the game record wait for its final word.
 
 The arrows on your board are drawn by a small helper process (`MetalMate Guides`) with no Dock icon. MetalMate's
 chess rules, notation and engine communication are its own code (`metalmate/mmchess`).
@@ -150,7 +157,12 @@ Everything lives on your Mac:
 - `~/Documents/MetalMate Games/`: each game as a text file with its PGN (optional).
 
 Nothing is uploaded. The only network access is downloading an engine when you ask for one (from GitHub or
-Homebrew's package servers).
+Homebrew's package servers). The data folder can only be read by you, and the log never holds the titles of the
+pages or windows you look at.
+
+Files are replaced in one step, so a crash or a full disk can't leave half of one behind. MetalMate also keeps a copy
+of your settings, engines, boards and game library that it knows to be good; if one of them is ever damaged, the copy
+takes over and the damaged file is kept beside it.
 
 ## Build it yourself
 
@@ -183,13 +195,16 @@ python3 -m venv .venv
 metalmate/
   app.py           entry point: splash, window, first-run setup
   session.py       the live loop: capture → recognise → track → analyse → show
+  macos.py         windows, screenshots, permission, shortcuts and other Mac features
   vision.py        board finding, calibration and piece recognition
   tracker.py       turning recognised positions into legal moves
   mmchess/         chess rules, SAN/FEN, PGN and the UCI engine protocol
   engine.py        UCI engine worker thread
   engines.py       installed engines, profiles and installers
+  lockin.py        the sandbox engines run in
   catalog.py       the Discover list
   storage.py       game library (SQLite), groups, PGN
+  files.py         writing and reading small files safely
   stats.py         statistics for the Stats page
   speech.py        spoken moves
   overlay*.py      the click-through arrows on your board

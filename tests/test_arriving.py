@@ -1,11 +1,10 @@
 """Boards seen under real conditions: switching desktops, another site's piece shapes remembered for the
 window, pieces being held, themed squares, and pages where MetalMate stays off."""
-from tests._qt import app  # noqa: F401  (offscreen Qt + scratch data folder; must be first)
+from tests._qt import app, fake_window  # noqa: F401  (offscreen Qt + scratch data folder; must be first)
 import sys
 import time
 import unittest
 from pathlib import Path
-from unittest import mock
 
 import numpy as np
 from PIL import Image, ImageDraw
@@ -51,18 +50,7 @@ class ArrivingTest(unittest.TestCase):
         self.addCleanup(self.s.shutdown)
         self.window = page(chess.Board())
         self.info = macos.WindowInfo(7, 1, "Safari", BOTS, 0, 0, 1000, 700, True)
-
-        def capture(window_id, rect=None):
-            if rect is None:
-                return self.window.copy()
-            x, y, w, h = (int(round(v)) for v in rect)
-            return self.window[y:y + h, x:x + w].copy()
-
-        for name, value in (("window_info", lambda wid: self.info), ("capture_window", capture),
-                            ("covering", lambda *a: (0.0, ""))):
-            p = mock.patch.object(macos, name, value)
-            p.start()
-            self.addCleanup(p.stop)
+        fake_window(self, lambda: self.info, lambda: self.window)
         self.s.source = Source("window", [X, Y, N, N], app="Safari", title=BOTS, window_id=7, pid=1, profile_id=None)
         self.s.source.win_size = [1000, 700]
 
@@ -75,7 +63,7 @@ class ArrivingTest(unittest.TestCase):
         for _ in range(times):
             rect, _ = self.s.resolve()
             if rect is not None:
-                self.s._process(macos.capture_window(7, (rect.x(), rect.y(), rect.width(), rect.height())))
+                self.s._process(self.s._grab(rect))
             time.sleep(0.22)
 
     def learn(self, name, shape=lambda b: b):
@@ -129,6 +117,43 @@ class ArrivingTest(unittest.TestCase):
         self.s.set_profile(self.learn("Practice Board board", other_shapes).id)
         self.s.set_source(Source("window", None, app="Safari", title="Elsewhere", window_id=9, pid=1))
         self.assertIsNone(self.s.profile_id)
+
+    def in_flight(self, before: chess.Board, move: chess.Move, t: float) -> np.ndarray:
+        """The page while a site slides a piece: it's `t` of the way (0 to 1) to its square."""
+        q = N // 8
+        without = before.copy(stack=False)
+        piece = without.remove_piece_at(move.from_square)
+        only = chess.Board(None)
+        only.set_piece_at(move.from_square, piece)
+        bare, lifted = GREEN.to_array(chess.Board(None), N).astype(int), GREEN.to_array(only, N).astype(int)
+        img, mask = GREEN.to_array(without, N), np.abs(lifted - bare).max(axis=2) > 8
+        dx = round(t * q * (chess.square_file(move.to_square) - chess.square_file(move.from_square)))
+        dy = round(-t * q * (chess.square_rank(move.to_square) - chess.square_rank(move.from_square)))
+        ys, xs = np.nonzero(mask)
+        inside = (ys + dy >= 0) & (ys + dy < N) & (xs + dx >= 0) & (xs + dx < N)
+        img[ys[inside] + dy, xs[inside] + dx] = lifted[ys[inside], xs[inside]]
+        return page(before, lambda _board: img)
+
+    def test_a_piece_in_the_air_is_not_a_new_board(self):
+        """In the first moves all 32 pieces are still there, so a frame that can't be read because a piece is
+        being moved (or held up) looked like the start of a game on a board to learn: MetalMate learned the
+        crooked piece and started the game's record over."""
+        self.s.set_profile(self.learn("Safari board").id)
+        for sans in (("e4", "c5", "Nf3"), ("Nf3", "d5")):
+            self.window = page(chess.Board())
+            self.s.new_game()
+            self.look(2)
+            b, learned, key = chess.Board(), self.s.profile, self.s._game_key
+            for san in sans:
+                move = b.parse_san(san)
+                for t in (0.1, 0.35, 0.8):
+                    self.window = self.in_flight(b, move, t)
+                    self.look(2)
+                b.push(move)
+                self.window = page(b)
+                self.look(2)
+            self.assertIs(self.s.profile, learned, "it still reads with what it learned from the real start")
+            self.assertEqual((self.s.history, self.s._game_key), (list(sans), key), "and it's one game")
 
     def test_off_on_live_games_against_people(self):
         self.assertIsNotNone(self.s.resolve()[0])

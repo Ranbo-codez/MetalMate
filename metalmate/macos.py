@@ -10,6 +10,10 @@ import time
 from dataclasses import dataclass
 
 import numpy as np
+from PIL import Image
+
+from .cocoa import float_on_all_spaces, hide_title_text  # noqa: F401
+from .log import get_logger
 
 IS_MAC = sys.platform == "darwin"
 
@@ -128,7 +132,7 @@ def covering(window_id: int, rect: tuple[float, float, float, float], owner_pid:
         iy = max(0.0, min(y + h, o.y + o.h) - max(y, o.y))
         frac = ix * iy / max(w * h, 1.0)
         if frac > worst:
-            worst, who = frac, f"{o.app} '{o.title}' {int(o.w)}x{int(o.h)} at ({int(o.x)},{int(o.y)})"
+            worst, who = frac, o.app  # not its title: this goes to the log, and titles can be private
     return worst, who
 
 
@@ -136,24 +140,63 @@ def covered_fraction(window_id: int, rect: tuple[float, float, float, float]) ->
     return covering(window_id, rect)[0]
 
 
-def capture_window(window_id: int, rect: tuple[float, float, float, float] | None = None) -> np.ndarray | None:
-    """RGB image of just this window (other windows and our overlay are left out).
-    `rect` is in screen coordinates; None captures the whole window."""
-    if not AVAILABLE:
-        return None
+def title_at(rect: tuple[float, float, float, float]) -> str:
+    """The title of the front window showing at the middle of a screen area ("" if there's none)."""
+    x, y = rect[0] + rect[2] / 2, rect[1] + rect[3] / 2
+    for w in list_windows(all_spaces=False):
+        if w.x <= x < w.x + w.w and w.y <= y < w.y + w.h:
+            return w.title
+    return ""
+
+
+def _window_pixels(window_id: int, rect: tuple[float, float, float, float] | None = None,
+                   small: bool = False) -> np.ndarray | None:
+    """Just this window as (h, w) pixels of 4 bytes each: blue, green, red, unused. `small`: one pixel per
+    point, also on Retina screens."""
     area = Quartz.CGRectNull if rect is None else Quartz.CGRectMake(*rect)
-    img = Quartz.CGWindowListCreateImage(
-        area, Quartz.kCGWindowListOptionIncludingWindow, window_id, Quartz.kCGWindowImageBoundsIgnoreFraming
-    )
+    how = Quartz.kCGWindowImageBoundsIgnoreFraming | (Quartz.kCGWindowImageNominalResolution if small else 0)
+    img = Quartz.CGWindowListCreateImage(area, Quartz.kCGWindowListOptionIncludingWindow, window_id, how)
     if img is None:
         return None
     w, h = Quartz.CGImageGetWidth(img), Quartz.CGImageGetHeight(img)
     if w == 0 or h == 0:
         return None
-    bpr = Quartz.CGImageGetBytesPerRow(img)
     data = Quartz.CGDataProviderCopyData(Quartz.CGImageGetDataProvider(img))
-    bgra = np.frombuffer(data, np.uint8).reshape(h, bpr)[:, : w * 4].reshape(h, w, 4)
-    return bgra[:, :, 2::-1].copy()
+    return np.frombuffer(data, np.uint32).reshape(h, Quartz.CGImageGetBytesPerRow(img) // 4)[:, :w]
+
+
+def rgb(pixels: np.ndarray) -> np.ndarray:
+    """(h, w) pixels of blue, green, red, unused -> an (h, w, 3) RGB picture."""
+    h, w = pixels.shape
+    pixels = np.ascontiguousarray(pixels)
+    return np.asarray(Image.frombuffer("RGB", (w, h), pixels, "raw", "BGRX", 0, 1))
+
+
+def capture_window(window_id: int, rect: tuple[float, float, float, float] | None = None,
+                   small: bool = False) -> np.ndarray | None:
+    """RGB image of just this window (other windows and our overlay are left out).
+    `rect` is in screen coordinates; None captures the whole window."""
+    pixels = _window_pixels(window_id, rect, small) if AVAILABLE else None
+    return None if pixels is None else rgb(pixels)
+
+
+class Camera:
+    """Takes pictures of the same spot again and again. While nothing there changes you get the very
+    same array back, so "is it the picture I already looked at?" is just `img is last_img`."""
+
+    def __init__(self) -> None:
+        self._pixels: np.ndarray | None = None
+        self._img: np.ndarray | None = None
+
+    def window(self, window_id: int, rect: tuple[float, float, float, float] | None = None) -> np.ndarray | None:
+        return self.develop(_window_pixels(window_id, rect)) if AVAILABLE else None
+
+    def develop(self, pixels: np.ndarray | None) -> np.ndarray | None:
+        if pixels is None:
+            return None
+        if self._img is None or not np.array_equal(pixels, self._pixels):
+            self._pixels, self._img = pixels, rgb(pixels)
+        return self._img
 
 
 def screen_capture_allowed() -> bool:
@@ -169,14 +212,25 @@ def request_screen_capture() -> bool:
     return bool(Quartz.CGRequestScreenCaptureAccess())
 
 
-def open_screen_recording_settings() -> None:
+def _open(*args: str) -> None:
     if IS_MAC:
-        subprocess.Popen(["open", "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"])
+        subprocess.Popen(["/usr/bin/open", *args], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL)
+
+
+def open_screen_recording_settings() -> None:
+    _open("x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")
 
 
 def reveal_in_finder(path: str) -> None:
-    if IS_MAC:
-        subprocess.Popen(["open", path])
+    """Show a folder's contents, or a file selected in its folder. Never opens the file itself: for an
+    engine that would run it."""
+    _open(path) if os.path.isdir(path) else _open("-R", path)
+
+
+def open_file(path: str) -> None:
+    """Open a document in the app that's set for it."""
+    _open(path)
 
 
 def app_icon_png(pid: int, size: int = 64) -> bytes | None:
@@ -193,52 +247,6 @@ def app_icon_png(pid: int, size: int = 64) -> bytes | None:
         ((0, 0), (size, size)), AppKit.NSZeroRect, AppKit.NSCompositingOperationCopy, 1.0)
     AppKit.NSGraphicsContext.restoreGraphicsState()
     return bytes(rep.representationUsingType_properties_(AppKit.NSBitmapImageFileTypePNG, {}))
-
-
-def _native(widget) -> bool:
-    """Only real Cocoa windows have an NSView behind winId() (not the offscreen platform in tests)."""
-    from PySide6.QtGui import QGuiApplication
-    return AppKit is not None and QGuiApplication.platformName() == "cocoa"
-
-
-def float_on_all_spaces(widget) -> bool:
-    """Let a Qt window appear on every desktop, including over other apps' full-screen windows."""
-    if not _native(widget):
-        return False
-    try:
-        import objc
-        view = objc.objc_object(c_void_p=ctypes.c_void_p(int(widget.winId())))
-        win = view.window()
-        if win is None:
-            return False
-        win.setCollectionBehavior_(
-            AppKit.NSWindowCollectionBehaviorCanJoinAllSpaces
-            | AppKit.NSWindowCollectionBehaviorFullScreenAuxiliary
-            | AppKit.NSWindowCollectionBehaviorStationary
-            | AppKit.NSWindowCollectionBehaviorIgnoresCycle)
-        win.setLevel_(AppKit.NSStatusWindowLevel)
-        win.setHidesOnDeactivate_(False)
-        return True
-    except Exception:
-        return False
-
-
-def hide_title_text(widget) -> bool:
-    """Keep the window's title for Mission Control and the Window menu, but don't draw it: the
-    sidebar runs up behind the traffic lights instead."""
-    if not _native(widget):
-        return False
-    try:
-        import objc
-        view = objc.objc_object(c_void_p=ctypes.c_void_p(int(widget.winId())))
-        win = view.window()
-        if win is None:
-            return False
-        win.setTitleVisibility_(AppKit.NSWindowTitleHidden)
-        win.setTitlebarAppearsTransparent_(True)
-        return True
-    except Exception:
-        return False
 
 
 def app_bundle_path() -> str | None:
@@ -265,8 +273,7 @@ def relaunch_after_exit() -> None:
                          start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     else:
         root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-        cmd = f'cd "{root}" && "{sys.executable}" -m metalmate'
-        subprocess.Popen(["/bin/sh", "-c", f"while kill -0 {os.getpid()} 2>/dev/null; do sleep 0.2; done; {cmd}"],
+        subprocess.Popen([sys.executable, "-m", "metalmate", "--after-pid", str(os.getpid())], cwd=root,
                          start_new_session=True)
 
 
@@ -307,6 +314,39 @@ def play_sound(name: str = "Tink") -> None:
     sound = AppKit.NSSound.soundNamed_(name)
     if sound is not None:
         sound.play()
+
+
+def begin_watching(reason: str):
+    """Keep macOS from slowing our timers down ("App Nap") while our window is hidden behind the game.
+    The Mac can still go to sleep. Returns what end_watching needs."""
+    if AppKit is None:
+        return None
+    allowing_idle_sleep = 0x00FFFFFF & ~(1 << 20)  # NSActivityUserInitiatedAllowingIdleSystemSleep
+    return AppKit.NSProcessInfo.processInfo().beginActivityWithOptions_reason_(allowing_idle_sleep, reason)
+
+
+def end_watching(activity) -> None:
+    if activity is not None:
+        AppKit.NSProcessInfo.processInfo().endActivity_(activity)
+
+
+def on_view_change(callback) -> list:
+    """Call `callback` when you switch desktops or apps or the Mac wakes up, so the board is looked at
+    straight away. Keep the returned list for as long as you want the calls."""
+    from PySide6.QtGui import QGuiApplication
+    if AppKit is None or QGuiApplication.platformName() != "cocoa":
+        return []
+
+    def call(_note) -> None:
+        try:
+            callback()
+        except Exception:  # an exception must not travel into macOS code: that ends the app
+            get_logger().exception("after switching desktop or app")
+
+    center = AppKit.NSWorkspace.sharedWorkspace().notificationCenter()
+    return [center.addObserverForName_object_queue_usingBlock_(name, None, None, call) for name in (
+        AppKit.NSWorkspaceActiveSpaceDidChangeNotification, AppKit.NSWorkspaceDidActivateApplicationNotification,
+        AppKit.NSWorkspaceDidWakeNotification)]
 
 
 # --------------------------------------------------------------- global hotkeys
@@ -409,7 +449,7 @@ class GlobalHotkeys:
             if handler:
                 handler()
         except Exception:
-            pass
+            get_logger().exception("shortcut failed")
         return 0
 
 

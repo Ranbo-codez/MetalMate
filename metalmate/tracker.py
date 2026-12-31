@@ -40,6 +40,14 @@ class TrackResult:
     replaced: int = 0               # moves: how many taken-back moves they take the place of
 
 
+def placement_squares(placement: str) -> list | None:
+    """The 64 squares of a placement, or None if it isn't one."""
+    try:
+        return chess.parse_placement(placement)
+    except ValueError:
+        return None
+
+
 def placement_board(placement: str) -> chess.Board | None:
     try:
         b = chess.Board(None)
@@ -110,6 +118,7 @@ class GameTracker:
         self._pending_count = 0
         self.turn_uncertain = False     # after a jump, the side to move was a guess
         self._undone: list[chess.Move] = []  # moves taken back (or only looked back past), in order
+        self._no_path: set = set()      # searches already made in vain, so they aren't made in every frame
 
     def reset(self, board: chess.Board | None = None) -> None:
         self.board = board.copy() if board else chess.Board()
@@ -118,6 +127,7 @@ class GameTracker:
         self._candidate = None
         self.turn_uncertain = False
         self._undone = []
+        self._no_path = set()
 
     def update(self, placement: str, fallback_turn: chess.Color = chess.WHITE, allow_resync: bool = True,
                highlighted: Callable[[], set[int]] | None = None) -> TrackResult:
@@ -244,12 +254,8 @@ class GameTracker:
 
     def _plies_back(self, placement: str) -> int | None:
         """How many moves ago the board looked like this, if it did."""
-        b = self.board.copy()
-        for plies in range(1, len(b.move_stack) + 1):
-            b.pop()
-            if b.board_fen() == placement:
-                return plies
-        return None
+        seen = placement_squares(placement)
+        return None if seen is None else self.board.moves_since(seen)
 
     def _redo(self, placement: str) -> list[chess.Move] | None:
         """Forward again through moves that were taken back."""
@@ -270,20 +276,28 @@ class GameTracker:
     @staticmethod
     def _explain(b: chess.Board, placement: str) -> list[chess.Move] | None:
         """The one or two moves from `b` that lead to `placement`."""
-        first = list(b.legal_moves)
-        for m in first:
-            b.push(m)
-            hit = b.board_fen() == placement
-            b.pop()
-            if hit:
-                return [m]
+        goal = placement_squares(placement)
+        # A piece that moved has left its square: that square must look different now, even when a piece of
+        # the other colour came to stand there. One move changes at most 4 squares (castling), two 8.
+        changed = set(b.differences(goal)) if goal is not None else set()
+        if not changed or len(changed) > 8:
+            return None
+        first = b.legal_moves_touching(changed, leaving=True)
+        if len(changed) <= 4:
+            for m in first:
+                b.push(m)
+                hit = not b.differences(goal)
+                b.pop()
+                if hit:
+                    return [m]
         # Both sides moved between screenshots.
         for m1 in first:
             b.push(m1)
             try:
-                for m2 in b.legal_moves:
+                left = set(b.differences(goal))
+                for m2 in b.legal_moves_touching(left, leaving=True) if len(left) <= 4 else ():
                     b.push(m2)
-                    hit = b.board_fen() == placement
+                    hit = not b.differences(goal)
                     b.pop()
                     if hit:
                         return [m1, m2]
@@ -294,28 +308,28 @@ class GameTracker:
     def find_path(self, placement: str, start: chess.Board | None = None) -> list[chess.Move] | None:
         """Legal moves leading from the tracked position (or `start`) to `placement`, if there's a short path
         (up to `deep_plies`). Only moves touching squares that still differ are tried."""
-        target = placement_board(placement)
+        goal = placement_squares(placement)
         b = (start or self.board).copy()
-        if target is None or not is_continuation(b, placement):
+        question = (placement, b.fen())
+        if goal is None or question in self._no_path or not is_continuation(b, placement):
             return None
-        goal = target.piece_map()
         deadline = time.monotonic() + self.deep_seconds
         path: list[chess.Move] = []
-
-        def diff() -> set[int]:
-            cur = b.piece_map()
-            return {sq for sq in set(cur) | set(goal) if cur.get(sq) != goal.get(sq)}
+        dead: set = set()  # positions that lead nowhere in the moves left: reached again by swapping moves
 
         def dfs(depth: int) -> bool:
-            if b.board_fen() == placement:
+            d = b.differences(goal)
+            if not d:
                 return True
             if depth == 0 or time.monotonic() > deadline:
                 return False
-            d = diff()
             if len(d) > 2 * depth + 2:  # each move fixes at most two squares (castling four, once)
                 return False
-            moves = [m for m in b.legal_moves if m.from_square in d or m.to_square in d]
-            moves.sort(key=lambda m: -(goal.get(m.to_square) == b.piece_at(m.from_square)))
+            key = (depth, b.fen())
+            if key in dead:
+                return False
+            moves = b.legal_moves_touching(set(d), leaving=depth == 1)
+            moves.sort(key=lambda m: goal[m.to_square] != b.piece_at(m.from_square))
             for m in moves:
                 b.push(m)
                 path.append(m)
@@ -323,6 +337,7 @@ class GameTracker:
                     return True
                 path.pop()
                 b.pop()
+            dead.add(key)
             return False
 
         for depth in range(3, self.deep_plies + 1):
@@ -330,6 +345,7 @@ class GameTracker:
                 return list(path)
             if time.monotonic() > deadline:
                 break
+        self._no_path.add(question)
         return None
 
     def _push(self, move: chess.Move) -> str:

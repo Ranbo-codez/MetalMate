@@ -3,6 +3,7 @@ import sys
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -51,3 +52,17 @@ class OverlayClientTest(unittest.TestCase):
             self.assertLess(time.monotonic() - t0, 2.0)
         finally:
             c.close()
+
+
+class UnseenTest(unittest.TestCase):
+    def test_test_copies_never_draw_on_the_screen(self):
+        """The real app is also run in automated tests, while someone may be using the Mac."""
+        with mock.patch.dict("os.environ", {"METALMATE_TEST_HIDDEN": "1"}), \
+                mock.patch.object(OverlayClient, "_spawn", return_value=None), \
+                mock.patch("metalmate.overlay_host.apply_message") as sent:
+            client = OverlayClient()
+            client.show()
+            client.clear("Learned this board")
+            self.assertTrue(client.isVisible(), "the app goes on as if it were showing")
+            self.assertFalse(client._local.isVisible())
+            self.assertNotIn({"op": "show"}, [c.args[1] for c in sent.call_args_list])

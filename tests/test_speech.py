@@ -1,6 +1,5 @@
 """Voice cues: wording, voice list parsing, repeat-until-played logic (with a stand-in for `say`)."""
 from tests._qt import app  # noqa: F401  (offscreen Qt + scratch data folder; must be first)
-import os
 import stat
 import sys
 import tempfile

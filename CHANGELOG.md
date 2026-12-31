@@ -1,6 +1,53 @@
 # Changelog
 
-## 1.4.4 (unreleased)
+## 1.5.0 (unreleased)
+
+A full pass over the code to make MetalMate faster, sturdier and safer. Numbers were measured on one
+Apple Silicon Mac; yours will differ.
+
+**Faster**
+
+- **Hardly uses the processor any more.** After every look at the board, a maths library left a thread spinning on
+  each core: with a still board on screen MetalMate kept about 3.5 cores busy, which drained the battery and slowed
+  the engine down. Now it's a few percent of one core. A picture that hasn't changed isn't read again, and a page without a
+  board isn't searched over and over.
+- **Arrows come sooner.** The first ones appear after a quick look and are updated if the engine changes its mind. In
+  games against chess.com bots they came 0.7 s after the bot's move instead of 1.2 s, and 0.9 s at worst instead of 3.4 s.
+- **Looks more often** (four times a second), and at once when you switch desktops, so a last move just before the
+  site's "You won!" is less likely to be missed.
+- Reading a board takes a third of the time, finding one on a page a quarter, and working out missed moves about a tenth.
+  Saving a move, opening the Games page and reopening Stats are much quicker too.
+
+**Sturdier**
+
+- **A piece in the air isn't a new board.** Moving or holding a piece in the first two moves could make MetalMate learn
+  the board again and start the game's record over.
+- **Damaged files don't cost you anything.** Settings, engines, boards and games are written in one step and have a good
+  copy to fall back on. A damaged file is put aside, not overwritten.
+- **Keeps following your game** when it can't be saved (say, the disk is full), and when something goes wrong in one look
+  at the board.
+- **The engine comes back by itself** if it crashes or hangs, and Stockfish is found again if it moved.
+- **Leela Chess Zero installs again.** Its package now needs extra libraries, which MetalMate fetches along with it. An
+  update no longer removes the version you have before the new one has proved to work.
+- **Recording switched on mid-game** records the whole game, not just the moves from then on.
+- **Only one MetalMate at a time.** Opening a second copy brings up the first one.
+- Unexpected errors are written to the log instead of vanishing.
+
+**Safer and more private**
+
+- **Engines are locked in.** They run in macOS's sandbox: no network, no changing files, no looking at your screen. The
+  few that need more can be allowed the network and files in their ⋯ menu under Engines.
+- **Downloads are checked.** Engines only come from GitHub's and Homebrew's servers, must match the published checksum,
+  and can't put files outside their own folder.
+- **Other programs can't inject code into MetalMate** any more (it uses macOS's hardened runtime).
+- **Nothing in your Downloads folder is run by itself.** A file named "stockfish" there used to be picked up. Add it with
+  *Engines → Add from file…* instead.
+- **"Show in Finder" shows an engine** instead of running it in Terminal.
+- **Titles of pages and windows stay out of the log.** After a restart of the Mac, MetalMate also no longer mistakes
+  another app's window for your board.
+- **Screen areas over a live game against people** are off too, like browser windows.
+
+## 1.4.4 (2026-12-31, not published as a download)
 
 - **Each site keeps its own piece shapes.** Choosing a new window carried over the last board's pieces, so
   chess.com could be read with the practice board's (knights came out as rooks). MetalMate now starts from the
