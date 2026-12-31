@@ -1,6 +1,6 @@
 """Security, privacy and fair play: what may be downloaded and from where, what's never logged or run by
 itself, names that look like HTML, and staying off live games against people."""
-from tests._qt import app, fake_window  # noqa: F401  (offscreen Qt + scratch data folder; must be first)
+from tests._qt import app, fake_window, new_session  # noqa: F401  (offscreen Qt + scratch data folder; must be first)
 import hashlib
 import io
 import json
@@ -22,10 +22,9 @@ from PySide6.QtCore import Qt
 from metalmate import config, engines, lockin, macos
 from metalmate import mmchess as chess
 from metalmate.catalog import CatalogEngine, github
-from metalmate.config import Settings
 from metalmate.engines import EngineRegistry, InstallError, InstallJob
 from metalmate.render import BoardRenderer
-from metalmate.session import LIVE_GAME_TEXT, LiveSession, Source
+from metalmate.session import LIVE_GAME_TEXT, Source
 from metalmate.ui.controls import Chip, ElidedLabel, label, tip
 from metalmate.vision import calibrate
 from tests.test_engines import FAKE
@@ -287,8 +286,7 @@ class NamesTest(unittest.TestCase):
 
 class FairPlayAndPrivacyTest(unittest.TestCase):
     def setUp(self):
-        self.s = LiveSession(Settings())
-        self.addCleanup(self.s.shutdown)
+        self.s = new_session(self)
         self.title, self.window = BOTS, BoardRenderer("green").to_array(chess.Board(), 480)
         fake_window(self, lambda: macos.WindowInfo(7, 1, "Safari", self.title, 0, 0, 480, 480, True), lambda: self.window)
         meta = self.s.profiles.save(calibrate(self.window)[0], "Safari board", self.window)

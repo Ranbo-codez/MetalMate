@@ -1,13 +1,34 @@
-# Exact versions the released app is built from (packaging/build_app.sh).
+# Exact versions the released app is built from (packaging/build_app.sh), each with the checksum of the one
+# file that's accepted for it, so nothing else can get into the app.
 # Chosen so every bundled binary runs on macOS 12 or later: newer Qt for Python wheels need macOS 15+.
-PySide6-Essentials==6.9.3
-shiboken6==6.9.3
-numpy==2.5.4
-pillow==13.0.0
-mss==10.2.0
-truststore==0.10.5
-pyobjc-core==12.2.2
-pyobjc-framework-Cocoa==12.2.2
-pyobjc-framework-Quartz==12.2.2
-pyinstaller==6.22.3
-pyinstaller-hooks-contrib==2026.9
+PySide6-Essentials==6.9.3 \
+    --hash=sha256:ad3664ff0ced9f92ed7872e512c86328894d29f262e6c3400400232a36dda357
+shiboken6==6.9.3 \
+    --hash=sha256:e9b240828790b8e21a50e66449a5aa8b99f9b8a538c80c1a325fa04f8364985e
+numpy==2.5.4 \
+    --hash=sha256:7415db95818b39ec475a5eea54d9e3b6bc83e3912158e46da3438cdce399804d
+pillow==13.0.0 \
+    --hash=sha256:f11a3c1358bb3c68012a7b1f41b223c3db9f7bfde90b481df028cfe1c3363313
+mss==10.2.0 \
+    --hash=sha256:e79f428899280e7e64e38365b5bfed683851ebea807eeaeadaf06eb8e0d67197
+truststore==0.10.5 \
+    --hash=sha256:9aaaedaefaf06d8b206278cf8b5012bc897f485a874503501e12d776df78951c
+pyobjc-core==12.2.2 \
+    --hash=sha256:950bd2d9c74634398c4e3d24ef2f213d4e23d705083697464fa67afedc53c1ad
+pyobjc-framework-Cocoa==12.2.2 \
+    --hash=sha256:600b1723184ca094931330e79355274949965460e23de38628d601b5a967baf9
+pyobjc-framework-Quartz==12.2.2 \
+    --hash=sha256:0ec9751904ef975bf0789d760dc4fadcb400edc4ffe4a736eb54971968babe5c
+pyinstaller==6.22.3 \
+    --hash=sha256:052f4a1cd4f81092ccb7a18fe8ebc9ecf832a5917317e39fb3775af4e959b253
+pyinstaller-hooks-contrib==2026.9 \
+    --hash=sha256:fb3e67dd64122561724c48ad0366ac9e8c16e638b63bf7d85de03bf3fdbf06c3
+# Needed by the ones above
+altgraph==0.17.5 \
+    --hash=sha256:f3a22400bce1b0c701683820ac4f3b159cd301acab067c51c653e06961600597
+macholib==1.16.4 \
+    --hash=sha256:da1a3fa8266e30f0ce7e97c6a54eefaae8edd1e5f86f3eb8b95457cae90265ea
+packaging==26.4 \
+    --hash=sha256:81383611a09c1bc0b08b76e0fd5829d7c6824c65b27a6aee339da133f4233ea2
+setuptools==84.2.1 \
+    --hash=sha256:ca140b45d5325a9478f880e351484f62fef15f336462e449ca0c03c873d589c2

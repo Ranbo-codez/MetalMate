@@ -1,6 +1,6 @@
 """Boards seen under real conditions: switching desktops, another site's piece shapes remembered for the
 window, pieces being held, themed squares, and pages where MetalMate stays off."""
-from tests._qt import app, fake_window  # noqa: F401  (offscreen Qt + scratch data folder; must be first)
+from tests._qt import app, fake_window, new_session  # noqa: F401  (offscreen Qt + scratch data folder; must be first)
 import sys
 import time
 import unittest
@@ -13,10 +13,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from metalmate import macos
 from metalmate import mmchess as chess
-from metalmate.config import Settings
 from metalmate.profiles import POOR_MATCH, plausibility, possible_material
 from metalmate.render import BoardRenderer
-from metalmate.session import LiveSession, Source, live_game_page
+from metalmate.session import Source, live_game_page
 from metalmate.tracker import GameTracker
 from metalmate.vision import CalibrationError, calibrate, extract, recognize, shows_board
 
@@ -46,8 +45,7 @@ def page(board: chess.Board, draw=None) -> np.ndarray:
 
 class ArrivingTest(unittest.TestCase):
     def setUp(self):
-        self.s = LiveSession(Settings())
-        self.addCleanup(self.s.shutdown)
+        self.s = new_session(self)
         self.window = page(chess.Board())
         self.info = macos.WindowInfo(7, 1, "Safari", BOTS, 0, 0, 1000, 700, True)
         fake_window(self, lambda: self.info, lambda: self.window)

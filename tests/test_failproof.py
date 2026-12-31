@@ -1,6 +1,6 @@
 """MetalMate keeps working when things go wrong: damaged files, a full disk, a missing or crashing engine,
 errors in the middle of a look, two copies at once."""
-from tests._qt import app, fake_window  # noqa: F401  (offscreen Qt + scratch data folder; must be first)
+from tests._qt import app, fake_window, new_session  # noqa: F401  (offscreen Qt + scratch data folder; must be first)
 import json
 import logging
 import os
@@ -20,7 +20,7 @@ from metalmate.engine import EngineWorker
 from metalmate.engines import EngineConfig, EngineRegistry
 from metalmate.profiles import ProfileStore
 from metalmate.render import BoardRenderer
-from metalmate.session import LiveSession, Source
+from metalmate.session import Source
 from metalmate.storage import GameStore
 from metalmate.vision import calibrate
 from tests.test_engines import fake_cmd, wait_for
@@ -274,8 +274,7 @@ class EnginesTest(Folder):
 
 class SessionTest(unittest.TestCase):
     def setUp(self):
-        self.s = LiveSession(Settings(interval_s=0.1))
-        self.addCleanup(self.s.shutdown)
+        self.s = new_session(self, Settings(interval_s=0.1))
         self.board = chess.Board()
         self.title = "Play Chess Online Against the Computer - Chess.com"
         self.info = lambda: macos.WindowInfo(7, 1, "Safari", self.title, 0, 0, 480, 480, True)

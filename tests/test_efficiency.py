@@ -1,6 +1,6 @@
 """MetalMate does no more work than it has to: an unchanged board isn't read again, a page without a board
 isn't searched over and over, known positions aren't analysed twice, and arrows come early."""
-from tests._qt import app, fake_window  # noqa: F401  (offscreen Qt + scratch data folder; must be first)
+from tests._qt import app, fake_window, new_session  # noqa: F401  (offscreen Qt + scratch data folder; must be first)
 import os
 import subprocess
 import sys
@@ -14,12 +14,11 @@ import numpy as np
 from metalmate import macos, vision
 from metalmate import mmchess as chess
 from metalmate import session as session_module
-from metalmate.config import Settings
 from metalmate.engine import EngineWorker
 from metalmate.engines import EngineConfig
 from metalmate.overlay_host import OverlayClient
 from metalmate.render import BoardRenderer
-from metalmate.session import AWAY_INTERVAL_S, QUICK_INTERVAL_S, LiveSession, Source
+from metalmate.session import AWAY_INTERVAL_S, QUICK_INTERVAL_S, Source
 from metalmate.tracker import GameTracker
 from metalmate.vision import calibrate
 from tests.test_engines import fake_cmd, wait_for
@@ -79,8 +78,7 @@ class CameraTest(unittest.TestCase):
 
 class LooksTest(unittest.TestCase):
     def setUp(self):
-        self.s = LiveSession(Settings())
-        self.addCleanup(self.s.shutdown)
+        self.s = new_session(self)
         self.window, self.title, self.onscreen = GREEN.to_array(chess.Board(), 480), BOTS, True
         fake_window(self, lambda: macos.WindowInfo(7, 1, "Safari", self.title, 0, 0, 480, 480, self.onscreen),
                     lambda: self.window)

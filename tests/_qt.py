@@ -16,6 +16,19 @@ from PySide6.QtWidgets import QApplication  # noqa: E402
 app = QApplication.instance() or QApplication([])
 
 
+def new_session(test, settings=None):
+    """A live session that knows none of the boards other tests have learned. (All tests share one data
+    folder when they run together, and a session tries every board it knows.)"""
+    import shutil
+
+    from metalmate.config import PROFILES_DIR, Settings
+    from metalmate.session import LiveSession
+    shutil.rmtree(PROFILES_DIR, ignore_errors=True)
+    session = LiveSession(settings or Settings())
+    test.addCleanup(session.shutdown)
+    return session
+
+
 def fake_window(test, info, picture) -> None:
     """For the rest of the test, macOS has just one window: `info()` says where it is and `picture()` what
     it shows (RGB). Everything above that, cameras included, is the real thing."""

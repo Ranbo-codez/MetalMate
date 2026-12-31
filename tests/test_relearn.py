@@ -2,7 +2,7 @@
 on the page while MetalMate still used the old spot) made every piece unreadable afterwards. Learning
 now refuses such screenshots, finds the board again first, and a known board that can't be read but
 shows the starting position is learned again by itself."""
-from tests._qt import app, fake_window  # noqa: F401  (offscreen Qt + scratch data folder; must be first)
+from tests._qt import app, fake_window, new_session  # noqa: F401  (offscreen Qt + scratch data folder; must be first)
 import sys
 import time
 import unittest
@@ -15,9 +15,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from metalmate import macos, vision
 from metalmate import mmchess as chess
-from metalmate.config import Settings
 from metalmate.render import BoardRenderer
-from metalmate.session import LiveSession, Source
+from metalmate.session import Source
 from metalmate.vision import GridError, calibrate, recognize
 
 START = chess.STARTING_BOARD_FEN
@@ -51,8 +50,7 @@ class GridCheckTest(unittest.TestCase):
 
 class RelearnTest(unittest.TestCase):
     def setUp(self):
-        self.s = LiveSession(Settings())
-        self.addCleanup(self.s.shutdown)
+        self.s = new_session(self)
         self.window = page(chess.Board())
         info = macos.WindowInfo(7, 1, "Safari", "Play vs Computer", 0, 0, 800, 700, True)
         fake_window(self, lambda: info, lambda: self.window)
