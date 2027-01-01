@@ -9,12 +9,11 @@ Apple Silicon Mac; yours will differ.
 
 - **Hardly uses the processor any more.** After every look at the board, a maths library left a thread spinning on
   each core: with a still board on screen MetalMate kept about 3.5 cores busy, which drained the battery and slowed
-  the engine down. Now it's a few percent of one core. A picture that hasn't changed isn't read again, and a page without a
+  the engine down. Now it's about 2% of one core. A picture that hasn't changed isn't read again, and a page without a
   board isn't searched over and over.
 - **Arrows come sooner.** The first ones appear after a quick look and are updated if the engine changes its mind. In
   games against chess.com bots they came 0.7 s after the bot's move instead of 1.2 s, and 0.9 s at worst instead of 3.4 s.
-- **Looks more often** (four times a second), and at once when you switch desktops, so a last move just before the
-  site's "You won!" is less likely to be missed.
+- **Looks more often** (four times a second), and at once when you switch desktops.
 - Reading a board takes a third of the time, finding one on a page a quarter, and working out missed moves about a tenth.
   Saving a move, opening the Games page and reopening Stats are much quicker too.
 
