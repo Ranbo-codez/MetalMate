@@ -95,12 +95,13 @@ def host_main() -> None:
     os._exit(0)
 
 
-def helper_command() -> list[str]:
+def helper_command(module: str = "metalmate.overlay_host") -> list[str]:
+    """How to start the helper: one small app for every role (see ROLE_ENV), or that module when run from source."""
     if getattr(sys, "frozen", False):
         helper = os.path.join(os.path.dirname(os.path.dirname(sys.executable)), "Helpers", "MetalMate Guides.app",
                               "Contents", "MacOS", "MetalMate Guides")
         return [helper if os.path.exists(helper) else sys.executable]
-    return [sys.executable, "-m", "metalmate.overlay_host"]
+    return [sys.executable, "-m", module]
 
 
 class OverlayClient:

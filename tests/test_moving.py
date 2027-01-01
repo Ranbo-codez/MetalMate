@@ -9,7 +9,7 @@ import numpy as np
 
 from metalmate import macos
 from metalmate import mmchess as chess
-from metalmate.session import page_of
+from metalmate.session import page_of, says_over
 from metalmate.vision import find_board
 from tests.test_arriving import BOTS, GREEN, N, WindowTest, X, Y, page
 
@@ -112,8 +112,10 @@ class MovingTest(WindowTest):
 
     def test_titles_that_change_during_a_game_are_one_page(self):
         game = "Play Stockfish level 3 • lichess.org"
-        for news in ("Your turn - ", "Waiting for opponent - ", "(2) ", "(1) Your turn - ", ""):
+        for news in ("Your turn - ", "Waiting for opponent - ", "(2) ", "(1) Your turn - ", "Game Over - ", ""):
             self.assertEqual(page_of(news + game), game)
+            self.assertEqual(says_over(news + game), news == "Game Over - ")
+        self.assertFalse(says_over("Game over screens - Wikipedia"))
         self.assertNotEqual(page_of("Chess Puzzles - Chess.com"), page_of(BOTS))
 
 

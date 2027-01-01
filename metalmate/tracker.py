@@ -35,7 +35,7 @@ class TrackResult:
     moves: list[str] = field(default_factory=list)   # SAN of newly detected moves
     filled_gap: bool = False        # moves were inferred across several missed screenshots
     turn_corrected: bool = False    # after a jump we guessed the wrong side to move; now fixed
-    undone: int = 0                 # takeback: how many moves back the board went
+    undone: int = 0                 # takeback, moves: how many moves back the board went (first)
     redone: int = 0                 # moves: how many of them (the first ones) had been taken back before
     replaced: int = 0               # moves: how many taken-back moves they take the place of
 
@@ -193,13 +193,17 @@ class GameTracker:
             if deep is not None:
                 return self._play(self._undone + deep, filled_gap=True)
         deep = self.find_path(placement)
-        if deep is not None:
+        instead = self._other_last_moves(placement)
+        if deep is not None and (instead is None or len(deep) <= instead[0] + len(instead[1])):
             return self._play(deep, filled_gap=True)
-        # Nothing connects it: only jump to it once it has stayed put for a while.
+        # Nothing connects it, or only a detour: believe anything else once it has stayed put for a while.
         if self.confirm and now - self._candidate_since < SETTLE_S:
             return TrackResult("pending")
         if not allow_resync:
             return TrackResult("pending")
+        if instead is not None:
+            self._take_back(instead[0])
+            return self._play(instead[1], undone=instead[0])
         board = self._guess_board(placement, fallback_turn)
         if board is None:
             return TrackResult("invalid")
@@ -225,6 +229,11 @@ class GameTracker:
         self._undone = []
         return True
 
+    def play(self, moves: list[chess.Move]) -> TrackResult:
+        """Moves that were worked out another way than from the whole board."""
+        self._candidate = None
+        return self._play(moves)
+
     def _play(self, moves: list[chess.Move], **how) -> TrackResult:
         redone = 0
         while redone < min(len(moves), len(self._undone)) and moves[redone] == self._undone[redone]:
@@ -244,6 +253,21 @@ class GameTracker:
         del self.log[-plies:]
         self._pending, self._pending_count = None, 0
         return TrackResult("takeback", undone=plies)
+
+    def _other_last_moves(self, placement: str) -> tuple[int, list[chess.Move]] | None:
+        """Perhaps the last move (or the last two) wasn't what it looked like: a piece was held still over a
+        square and then put elsewhere, or the move was only worked out. Gives how many moves to take back, and
+        the one or two that were played instead."""
+        before, question = self.board.copy(), (placement, self.board.fen(), "other last moves")
+        if question in self._no_path:
+            return None
+        for plies in range(1, min(2, len(before.move_stack)) + 1):
+            before.pop()
+            moves = self._explain(before, placement)
+            if moves is not None:
+                return plies, moves
+        self._no_path.add(question)
+        return None
 
     def latest(self) -> chess.Board:
         """The furthest the game got: the board with any taken-back moves played again."""

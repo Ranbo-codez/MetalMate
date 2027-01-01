@@ -9,10 +9,15 @@ if getattr(sys, "frozen", False):
                 not (name == "QT_PLUGIN_PATH" and os.environ[name].startswith(sys._MEIPASS + os.sep)):
             del os.environ[name]
 
-if os.environ.get("METALMATE_ROLE") == "overlay":
+role = os.environ.get("METALMATE_ROLE")
+if role == "overlay":
     from metalmate.overlay_host import host_main  # the background helper that draws the guides
 
     host_main()
+elif role == "words":
+    from metalmate.words import reader_main  # the one that reads what a site writes over the board
+
+    reader_main()
 else:
     from metalmate.app import main
 

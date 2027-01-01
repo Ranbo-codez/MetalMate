@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import os
 import re
+import threading
 import time
 from collections import OrderedDict
 from dataclasses import asdict, dataclass, replace
@@ -19,12 +20,13 @@ from metalmate import mmchess as chess
 from PIL import Image
 from PySide6.QtCore import QObject, QRect, QTimer, Signal
 
-from . import macos, openings, review
+from . import macos, openings, review, words
 from .capture import ScreenGrabber
 from .config import (APP_NAME, DB_PATH, DEBUG_DIR, ENGINES_PATH, NOTES, PROFILES_DIR, SNAPSHOT_DIR, Settings,
                      find_stockfish, number)
 from .draw import short_eval
 from .engine import Analysis, EngineWorker, format_score
+from .ending import Ending, last_moves, read_ending, still_there
 from .engines import EngineRegistry
 from .log import get_logger, log_error
 from .overlay import Arrow, screen_scale_for
@@ -32,7 +34,7 @@ from .overlay_host import OverlayClient
 from .profiles import POOR_MATCH, ProfileStore, mostly_sure, plausibility
 from .speech import Speaker, hint_words, move_words
 from .storage import GameStore, opponent_from_title
-from .tracker import GameTracker, is_continuation
+from .tracker import CONFIRM_S, GameTracker, is_continuation
 from .vision import (BLANK, MAX_GRID_OFFSET, NOT_A_BOARD, CalibrationError, Features, GridError, calibrate,
                      explain_calibration_failure, extract, find_board, grid_misalignment, highlighted_squares, is_blank,
                      off_by_whole_squares, recognize, refine_grid, shows_board)
@@ -51,6 +53,10 @@ TEXT_FILE_DELAY_MS = 2500  # a game's text file is written once the moves pause
 REMEMBERED = 64         # positions whose finished analysis is kept, for looking back and forth
 WINDOW_SETTLE_S = 0.4   # a window that just came into view, moved or resized is read once it's still this long
 THUMBNAIL_S = 10.0      # how long a window that only shrank is taken for a Mission Control thumbnail
+COVER_READS = 6         # times the words over a covered board are read, looking for the game's result...
+COVER_EVERY_S = 0.7     # ...at least this far apart
+PAGE_READS = 3          # the same for a page whose title says "Game over"
+COVERED_AT_MOST_S = 30  # a board that looks covered for longer just looks different now
 RELEARN_AFTER_S = 1.5   # a board that was readable is only learned again after being unreadable this long
 STALE_S = 1.5           # unsure of the position this long: clear the arrows rather than show outdated ones
 TAKEBACK_PLIES = 6      # moves replaced after a takeback; beyond this it's a new game that starts the same way
@@ -128,12 +134,17 @@ _LIVE_GAME = re.compile(r"2 Player Chess - Chess\.com|"
 
 
 # What sites put in front of a page's title while a game goes on: "(2) " for messages, and whose turn it is.
-_TITLE_NEWS = re.compile(r"^(\(\d+\)\s*)?((Your turn|Waiting for opponent|Game over|Aborted)\s+-\s+)?")
+_TITLE_NEWS = re.compile(r"^(\(\d+\)\s*)?((Your turn|Waiting for opponent|(?P<over>Game over))\s+-\s+)?", re.I)
 
 
 def page_of(title: str) -> str:
     """A page's title without what changes on it during a game."""
     return _TITLE_NEWS.sub("", title or "")
+
+
+def says_over(title: str) -> bool:
+    """Whether a page's title says that its game is over, as on Lichess. How it ended stands beside the board."""
+    return _TITLE_NEWS.match(title or "")["over"] is not None
 
 
 LIVE_GAME_TEXT = ("This page is for live games against people, so MetalMate is paused here. "
@@ -160,6 +171,7 @@ class LiveSession(QObject):
     engine_changed = Signal()              # engine status (running, error)
     view_changed = Signal()                # guides / hint / eval / lines / voice toggled
     notice = Signal(str)                   # something the user should know that isn't about this moment
+    _cover_read = Signal(int, object, object)  # (game, its record, Ending or None), from the thread that read it
 
     def __init__(self, settings: Settings) -> None:
         super().__init__()
@@ -261,6 +273,15 @@ class LiveSession(QObject):
         self.evals: dict[int, float] = {}        # ply -> white-POV cp, for the live graph
         self._raw_evals: dict[int, tuple] = {}   # ply -> (cp, mate, best, depth, engine), flushed into the DB
         self._game_title = ""
+        self.ending: Ending | None = None        # how the site says the game ended, when the board doesn't show it
+        self._seen_since_end = False             # whether the board was readable again after that
+        self._glimpse: tuple = (None, [], 0.0)   # a reading of part of the board, the last moves in it, since when
+        self._plain_usually: tuple = (None, 0)   # a profile, and how many squares show plainly with it
+        self._covered_since: float | None = None
+        self._cover_reads, self._cover_at, self._cover_busy = 0, 0.0, False
+        self._page_reads = 0
+        self._cover_read.connect(self._on_cover_read)
+        self._reader_prepared = False
         for note in [*NOTES, *self.profiles.notes, *self.store.notes, *self.engines.notes]:
             self.log.warning(note)
         NOTES.clear()
@@ -887,6 +908,9 @@ class LiveSession(QObject):
         # No legal-looking board in view: another tab, a popup, a page loading. Pause, don't end.
         # A reading that fits badly is no better: those are other piece shapes than the ones we know.
         if fit is None or fit < POOR_MATCH:
+            over = self.how_it_ended() is not None
+            if not over and self._look_for_the_end(rec, img, read=self._absent_frames >= 1):
+                return
             if self._relearn_if_start(img):
                 return
             if self._try_saved_boards(img):
@@ -894,9 +918,12 @@ class LiveSession(QObject):
                 return
             self._check_still_lined_up(img)
             self._mark_unsure()
+            same_page = page_of(self.window_title) == page_of(self._game_title)
+            if TRACE and same_page and self._absent_frames < 8:
+                self._keep_trace_frame(img, "covered")
             # Only ever keep pictures of a board: other pages are none of our business.
             if self._absent_frames == 2 and self._debug_saved < AUTO_DEBUG_FRAMES and shows_board(img) and \
-                    (not self._game_title or page_of(self.window_title) == page_of(self._game_title)):
+                    (not self._game_title or same_page):
                 self._debug_saved += 1
                 try:
                     self.log.info("unreadable board saved for diagnosis: %s", self.save_debug_snapshot(auto=True))
@@ -906,10 +933,11 @@ class LiveSession(QObject):
             if self._absent_frames >= 2 and not self.board_absent:
                 self.board_absent = True
                 self.speaker.stop()
-                self.log.info("board out of view (%s)", "same page" if page_of(self.window_title) == page_of(self._game_title)
-                              else "another page")  # which page is nobody's business, not even the log's
-                self.set_status("The board isn't in view (another tab?). Your game is paused and carries on "
-                                "when it's back.", "info")
+                # (Which other page it is, is nobody's business, not even the log's.)
+                self.log.info("board out of view (%s)", "same page" if same_page else "another page")
+                if not over:
+                    self.set_status(("Something covers the board." if same_page else "The board isn't in view (another tab?).")
+                                    + " Your game is paused and carries on when it's back.", "info")
                 self._sync_overlay()
             self._note_lost(True)
             return
@@ -962,10 +990,14 @@ class LiveSession(QObject):
         # running game. One where somebody moves is.
         playing = bool(self.history) and not self.tracker.board.is_game_over()
         still = away and playing and len(self._away_boards) < 2
-        allow = (not away or self._away_seen[1] >= needed) and not still and not self._board_lost
+        covered = self._partly_covered(rec)  # pieces under a popup haven't left the board
+        allow = (not away or self._away_seen[1] >= needed) and not still and not self._board_lost and not covered
         result = self.tracker.update(placement, fallback_turn=self.my_color(), allow_resync=allow,
                                      highlighted=lambda: highlighted_squares(img, self.white_bottom))
         if result.kind in ("pending", "invalid", "changing"):
+            if covered and self.how_it_ended() is None \
+                    and self._look_for_the_end(rec, img, read=result.kind != "changing"):
+                return
             if result.kind != "changing":
                 self._check_still_lined_up(img)  # a board read one column off makes no sense, or worse, some
             self._mark_unsure()
@@ -973,29 +1005,21 @@ class LiveSession(QObject):
                 self._recheck_soon()
         else:
             self._mark_sure()
+        if says_over(self.window_title) and self.how_it_ended() is None and self.history and not away \
+                and self.source.kind == "window":
+            self._read_the_page()
         if TRACE:
             self.log.info("trace frame %s %s seen=%s board=%s", result.kind, " ".join(result.moves), placement,
                           self.tracker.board.board_fen())
-            if result.kind in ("pending", "invalid", "resync") and self._trace_frames < 300:
-                self._trace_frames += 1  # keep the screenshots the tracker couldn't explain, for diagnosis
-                folder = DEBUG_DIR.parent / "trace-frames"
-                folder.mkdir(exist_ok=True)
-                Image.fromarray(img).save(folder / f"{time.strftime('%H%M%S')}-{int(time.time() * 1000) % 1000:03d}"
-                                                   f"-{result.kind}.png")
+            if result.kind in ("pending", "invalid", "resync"):
+                self._keep_trace_frame(img, result.kind)
         if result.kind in ("moves", "same", "takeback"):
             self._note_lost(False)
+            self._plain_usually, self._cover_reads = (profile, int(rec.clear.sum())), 0
+            if result.kind == "same":
+                self._seen_since_end = True
         if result.kind == "moves":
-            if result.turn_corrected:
-                self._turn_corrected(len(result.moves))
-            self._record_moves(len(result.moves), img, result.redone, result.replaced)
-            if result.redone == len(result.moves):
-                self.set_status("Forward again in the game.", "ok")
-            elif result.filled_gap:
-                self.set_status(f"Caught up on {len(result.moves)} moves played while the board was out of view.", "ok")
-            else:
-                self.set_status("Detected " + ", ".join(result.moves), "ok")
-            self._announce_opponent(result.moves[result.redone:])
-            self._position_changed()
+            self._moves_seen(result, img)
         elif result.kind == "takeback":
             # Taken back, or only looking back: the record keeps these moves until another one is played.
             del self.history[-result.undone:]
@@ -1021,15 +1045,180 @@ class LiveSession(QObject):
         elif result.kind == "pending" and still and self._away_seen[1] >= needed:
             self.set_status("There's another board on this page. Your game is kept; I'll follow this one once a move "
                             "is played on it.", "info")
+        elif result.kind == "pending" and covered:
+            self.set_status("Something covers the board. Your game carries on when it's gone.", "info")
         elif result.kind == "pending":
             self.set_status("Board is changing…", "info")
         elif result.kind == "changing":
             pass  # waiting for a second screenshot to confirm (a quarter of a second)
         elif self._covered:
             self.set_status("The board is covered by another window, so the guides are hidden.", "warn")
+        elif self.how_it_ended() is not None:
+            self.set_status(self.ending_text(), "ok")
         elif self.status_level != "error":
             turn = self.tracker.board.turn
             self.set_status("Your move." if turn == self.my_color() else "Waiting for your opponent…", "ok")
+
+    def _keep_trace_frame(self, img, why: str) -> None:
+        """Keep a screenshot that couldn't be explained, for diagnosis (only when tracing)."""
+        if self._trace_frames < 300:
+            self._trace_frames += 1
+            folder = DEBUG_DIR.parent / "trace-frames"
+            folder.mkdir(exist_ok=True)
+            Image.fromarray(img).save(folder / f"{time.strftime('%H%M%S')}-{int(time.time() * 1000) % 1000:03d}-{why}.png")
+
+    def _moves_seen(self, result, img) -> None:
+        if result.turn_corrected:
+            self._turn_corrected(len(result.moves))
+        if result.undone:
+            del self.history[-result.undone:]
+        self._record_moves(len(result.moves), img, result.redone, result.replaced)
+        if self.how_it_ended() is not None:
+            self.set_status(self.ending_text(), "ok")
+        elif result.undone:
+            self.set_status("Put right: it was " + ", ".join(result.moves) + ".", "ok")
+        elif result.redone == len(result.moves):
+            self.set_status("Forward again in the game.", "ok")
+        elif result.filled_gap:
+            self.set_status(f"Caught up on {len(result.moves)} moves played while the board was out of view.", "ok")
+        else:
+            self.set_status("Detected " + ", ".join(result.moves), "ok")
+        self._announce_opponent(result.moves[result.redone:])
+        self._position_changed()
+        self._seen_since_end = True
+        self._prepare_reader()
+
+    # ------------------------------------------------------------ the end of a game
+
+    def how_it_ended(self) -> Ending | None:
+        """The result of this game, from the board or from what the site said; None while it's going on."""
+        outcome = self.tracker.board.outcome()
+        if outcome is not None:
+            return Ending(outcome.result(), outcome.termination.name.replace("_", " ").title())
+        return self.ending
+
+    def ending_text(self) -> str:
+        end = self.how_it_ended()
+        if end is None:
+            return ""
+        if end.result == "*":
+            return "The game was aborted."
+        who = "it's a draw" if end.winner is None else "you won!" if end.winner == self.my_color() else "you lost"
+        return f"{end.how}: {who}" + ("" if who.endswith("!") else ".")
+
+    def _look_for_the_end(self, rec, img, read: bool) -> bool:
+        """The board of a running game can't be made out, perhaps because it just ended: sites put badges on the
+        kings then, and a popup over the board. Finds the last move in what still shows, or (if `read`) the
+        result in the site's own words. True if a last move was found: nothing else to do with this picture."""
+        board, now = self.tracker.board, time.monotonic()
+        if not self.history or not still_there(board, rec, self.white_bottom):
+            return False
+        seen, moves, since = self._glimpse
+        if seen is not rec:
+            found = last_moves(board, rec, self.white_bottom)
+            self._glimpse = seen, moves, since = rec, found, since if found and found == moves else now
+        if moves:
+            if now - since >= CONFIRM_S:  # as long as every other move has to be there
+                self.log.info("the last move was worked out from the part of the board that shows")
+                self._glimpse = (None, [], now)
+                self._moves_seen(self.tracker.play(moves), img)
+            else:
+                self._recheck_soon()
+            return True
+        if read:
+            self._read_what_covers(img)
+        return False
+
+    def _partly_covered(self, rec) -> bool:
+        """Far fewer squares show plainly than usual on this board: something lies over it. (If that doesn't end,
+        it isn't covered; it only looks different now.)"""
+        profile, usual = self._plain_usually
+        if profile is not self.profile or usual - int(rec.clear.sum()) < 8:
+            self._covered_since = None
+            return False
+        now = time.monotonic()
+        if self._covered_since is None:
+            self._covered_since = now
+        return now - self._covered_since < COVERED_AT_MOST_S
+
+    def _prepare_reader(self) -> None:
+        """Reading words takes macOS several seconds the first time ever. Better now than when a game ends."""
+        if self._reader_prepared:
+            return
+        self._reader_prepared = True
+
+        def prepare() -> None:
+            try:
+                words.prepare()
+            except Exception as exc:
+                log_error("preparing to read words", exc)
+
+        threading.Thread(target=prepare, name="prepare-reader", daemon=True).start()
+
+    def _read_what_covers(self, img) -> None:
+        """Something covers the board of the running game: see whether it says how the game ended. macOS reads
+        the words, on this Mac; only the result is kept."""
+        now = time.monotonic()
+        if self._cover_busy or self._cover_reads >= COVER_READS or now - self._cover_at < COVER_EVERY_S \
+                or not self._first_time("words", img):
+            return
+        self._cover_reads, self._cover_at, self._cover_busy = self._cover_reads + 1, now, True
+        self._read_words(img)
+
+    def _read_the_page(self) -> None:
+        """The page's title says that the game is over, and the board doesn't show why: read it beside the board."""
+        now = time.monotonic()
+        if self._cover_busy or self._page_reads >= PAGE_READS or now - self._cover_at < COVER_EVERY_S:
+            return
+        self._page_reads, self._cover_at = self._page_reads + 1, now
+        img = macos.capture_window(self.source.window_id)
+        if img is not None:
+            self._cover_busy = True
+            self._read_words(img, whole_page=True)
+
+    def _read_words(self, img, whole_page: bool = False) -> None:
+        game, gid, me, now = self._game_key, self.game_id, self.my_color(), time.monotonic()
+
+        def read() -> None:
+            ending = None
+            try:
+                lines = words.read_words(img)
+                ending = read_ending(lines, me, whole_page)
+                if TRACE:
+                    self.log.info("trace words: %d lines in %.2f s", len(lines), time.monotonic() - now)
+            except Exception as exc:
+                log_error("reading the words over the board", exc)
+            self._cover_read.emit(game, gid, ending)
+
+        threading.Thread(target=read, name="read-words", daemon=True).start()
+
+    def _on_cover_read(self, game: int, gid: int | None, ending: Ending | None) -> None:
+        self._cover_busy = False
+        if ending is None:
+            return
+        if game != self._game_key:  # a rematch has begun meanwhile
+            g = self.store.game(gid) if gid is not None else None
+            if g is not None and g.result == "*":
+                self.store.finish_game(gid, ending.result, ending.how)
+                self._write_text(gid, now=True)
+                self.library_changed.emit()
+            return
+        if self.how_it_ended() is not None:
+            return
+        self.log.info("the site says how the game ended: %s, %s", ending.result, ending.how)
+        if self.last_rec is not None:
+            moves = last_moves(self.tracker.board, self.last_rec, self.white_bottom, ending)
+            if moves:
+                self._moves_seen(self.tracker.play(moves), self.last_img)
+                if self.how_it_ended() is not None:  # now the board tells it
+                    return
+        self.ending, self._seen_since_end = ending, False
+        if self.game_id is not None:
+            self.store.finish_game(self.game_id, ending.result, ending.how)
+            self._write_text(self.game_id, now=True)
+        self._position_changed()
+        self.set_status(self.ending_text(), "ok")
+        self.library_changed.emit()
 
     # ------------------------------------------------------------ recording
 
@@ -1048,6 +1237,7 @@ class LiveSession(QObject):
         self.evals = {}
         self._raw_evals = {}
         self._game_title = self.window_title
+        self.ending, self._glimpse, self._cover_reads, self._page_reads = None, (None, [], 0.0), 0, 0
 
     # Backwards-compatible name used by the self-test and older code paths.
     _begin_segment = _begin_game
@@ -1131,6 +1321,10 @@ class LiveSession(QObject):
         count -= redone
         if count == 0:
             return
+        if self.ending is not None and self._seen_since_end:  # it goes on after all
+            self.ending = None
+            if self.game_id is not None:
+                self.store.finish_game(self.game_id, "*", "")
         if replaced:
             count = self._replace_moves(count, replaced)
         if self.game_id is None and self.settings.record_games:
@@ -1162,9 +1356,6 @@ class LiveSession(QObject):
         if replaced > TAKEBACK_PLIES or gone:
             # Nobody takes back that much. More likely the last game's record was only looked at, or its
             # start went by unseen, and this is a new game that begins the same way. Leave the old one be.
-            if gid is not None and not gone and gid == self.game_id:
-                g = self.store.game(gid)
-                self.store.finish_game(gid, g.result, g.termination)
             start = self.tracker.board.root().fen()
             self._begin_game(start, mid_game=start != chess.STARTING_FEN)
             count = len(self.tracker.board.move_stack)
@@ -1251,7 +1442,6 @@ class LiveSession(QObject):
                     self.game_id = gid
                     self._maybe_snapshot(self.last_img, g.ply_count, final=True)
                     self.game_id = None
-                self.store.finish_game(gid, g.result, g.termination)
         self.library_changed.emit()
 
     # -------------------------------------------------------------- analysis
@@ -1277,10 +1467,8 @@ class LiveSession(QObject):
         for old in [t for t in self._token_ply if t < self._token - 50]:
             del self._token_ply[old]
         self.position_changed.emit()
-        if board.is_game_over():
-            outcome = board.outcome()
-            text = "Checkmate" if outcome.termination == chess.Termination.CHECKMATE else "Game over"
-            self.overlay.clear(f"{text}  {outcome.result()}")
+        if self.how_it_ended() is not None:
+            self.overlay.clear(self.ending_text())
             self.analysis_changed.emit()
             return
         mine = self.suggest_now(board)
@@ -1367,7 +1555,7 @@ class LiveSession(QObject):
         self.overlay.setWindowOpacity(self.settings.overlay_opacity)
         board = self.tracker.board
         an = self.analysis
-        if an is None or an.board.fen() != board.fen():
+        if an is None or an.board.fen() != board.fen() or self.ending is not None:
             return
         s = self.settings
         best = an.lines[0]

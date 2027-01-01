@@ -362,11 +362,10 @@ class LivePage(QWidget):
         me = self.s.my_color()
         st = self.s.settings
         turn_text = f"{color_name(board.turn)} to move · you're {color_name(me)}"
-        if board.is_game_over():
-            outcome = board.outcome()
-            self.best.setText(outcome.result())
+        if (end := self.s.how_it_ended()) is not None:
+            self.best.setText(end.result if end.result != "*" else "—")
             self.eval_chip.setText("")
-            self.best_info.setText(outcome.termination.name.replace("_", " ").title())
+            self.best_info.setText(self.s.ending_text())
             self.lines.setText("")
             self.board.set_arrows([])
             return

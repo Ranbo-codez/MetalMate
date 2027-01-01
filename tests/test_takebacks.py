@@ -127,6 +127,21 @@ class TrackerTakebackTest(unittest.TestCase):
         self.assertEqual(self.show(t, b).replaced, 0, "only the first different move replaces anything")
         self.assertEqual(t.board.fen(), b.fen())
 
+    def test_the_last_move_was_another_one(self):
+        """A piece held still over a square looks like a move there. Then it's put somewhere else."""
+        for real in (["Qh5"], ["Nf3"], ["Nf3", "Nc6"]):
+            t, b = self.follow("e4 e5 Qf3")
+            b.pop()
+            for san in real:
+                b.push_san(san)
+            res = self.show(t, b)
+            self.assertEqual((res.kind, res.moves, res.undone, res.replaced), ("moves", real, 1, 1))
+            self.assertEqual(t.board.fen(), b.fen())
+        t, _ = self.follow("e4 e5 Qf3 Nc6")                       # noticed only after the reply
+        b = game("e4 e5 Nf3 Nc6")
+        res = self.show(t, b)
+        self.assertEqual((res.moves, res.undone, res.replaced, t.board.fen()), (["Nf3", "Nc6"], 2, 2, b.fen()))
+
     def test_same_move_then_a_different_reply(self):
         t, b = self.follow("e4 e5 Nf3 Nc6")
         self.show(t, back(b, 2))
@@ -264,6 +279,18 @@ class SessionTakebackTest(unittest.TestCase):
         self.assertEqual([p for p, _ in s.store.snapshots(gid)], [1, 2, 3, 4, 5, 6, 7])
         self.assertEqual(s.store.evals(gid), {p: p * 10.0 for p in range(1, 8)})
         self.assertEqual(len(self.new_games()), 1)
+
+    def test_a_piece_that_went_elsewhere_after_all(self):
+        """Qf3 was only the queen being held there: the record gets the move that was really played."""
+        b = self.play("e4 e5 Qf3")
+        gid = self.s.game_id
+        b.pop()
+        b.push_san("Qh5")
+        self.show(b, 8)
+        self.play("Nc6 Bc4", b)
+        self.assertEqual(self.recorded(gid), "e4 e5 Qh5 Nc6 Bc4".split())
+        self.assertEqual(self.s.history, "e4 e5 Qh5 Nc6 Bc4".split())
+        self.assertEqual((self.s.game_id, self.s.gap_plies), (gid, set()), "the same game, without a gap")
 
     def test_shorter_after_the_takeback(self):
         """Nothing of the moves taken back stays behind when the new line is shorter."""

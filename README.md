@@ -42,7 +42,7 @@
 - **Keeps up with the game.** Switch tabs, check your email, come back: it's still the same game. Missed a few moves
   while you were away? MetalMate works out what was played. Animations and half-drawn frames don't turn into
   phantom moves.
-- **Your game library.** Every game is saved with moves and evaluations. Replay games, see blunders and accuracy,
+- **Your game library.** Every game is saved with its moves, evaluations and result. Replay games, see blunders and accuracy,
   add opponents and notes, organise games into groups and favourites, and export as PGN.
 - **Stats that mean something.** Score by colour, accuracy trend and by phase, blunders per 100 moves, where your
   mistakes happen and with which piece, openings, opponents, comebacks, streaks and personal bests.
@@ -143,7 +143,10 @@ bundle any.
 4. **Follow the game.** A new position must be seen in two screenshots before it counts, so a piece caught
    mid-slide is never taken for a move. Positions are then matched against legal continuations, including several
    missed moves. If MetalMate isn't sure of the position, it clears the arrows instead of showing outdated ones.
-5. **Ask the engine.** The position goes to the selected UCI engine profile. The first arrows appear after a short
+5. **Notice the end.** Sites cover the board right after the last move, so MetalMate works that move out from the
+   squares that still show. When a game ends without mate (somebody resigns, time runs out, a draw) the board can't
+   tell, so macOS reads the site's own words, on your Mac. This works for pages in English.
+6. **Ask the engine.** The position goes to the selected UCI engine profile. The first arrows appear after a short
    look and are updated if the engine changes its mind; the voice and the game record wait for its final word.
 
 The arrows on your board are drawn by a small helper process (`MetalMate Guides`) with no Dock icon. MetalMate's
@@ -156,7 +159,8 @@ Everything lives on your Mac:
 - `~/Library/Application Support/MetalMate/`: settings, engines, board profiles and the game library (SQLite).
 - `~/Documents/MetalMate Games/`: each game as a text file with its PGN (optional).
 
-Nothing is uploaded. The only network access is downloading an engine when you ask for one (from GitHub or
+Nothing is uploaded. Words are only read when something covers the board of a game you're playing, or when the
+page's title says the game is over, and only the result is kept. The only network access is downloading an engine when you ask for one (from GitHub or
 Homebrew's package servers). The data folder can only be read by you, and the log never holds the titles of the
 pages or windows you look at.
 
@@ -198,6 +202,8 @@ metalmate/
   macos.py         windows, screenshots, permission, shortcuts and other Mac features
   vision.py        board finding, calibration and piece recognition
   tracker.py       turning recognised positions into legal moves
+  ending.py        how a game ended: the last move and the result
+  words.py         text recognition, in a helper process
   mmchess/         chess rules, SAN/FEN, PGN and the UCI engine protocol
   engine.py        UCI engine worker thread
   engines.py       installed engines, profiles and installers

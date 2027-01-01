@@ -25,6 +25,7 @@ def new_session(test, settings=None):
     from metalmate.session import LiveSession
     shutil.rmtree(PROFILES_DIR, ignore_errors=True)
     session = LiveSession(settings or Settings())
+    session._reader_prepared = True  # no helper process for every game a test plays
     test.addCleanup(session.shutdown)
     return session
 

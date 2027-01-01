@@ -17,8 +17,20 @@ Apple Silicon Mac; yours will differ.
 - Reading a board takes a third of the time, finding one on a page a quarter, and working out missed moves about a tenth.
   Saving a move, opening the Games page and reopening Stats are much quicker too.
 
+**How games end**
+
+- **The mating move and the result are recorded.** chess.com covers the board a moment after the last move: first with
+  labels on the two kings, then with a popup. MetalMate was usually too late and left the game without a result. Now it
+  works the last move out from the squares that still show.
+- **So are resignations, draws, and games lost on time.** The board doesn't show those, so MetalMate reads the site's
+  own words, such as "Martin won by resignation", or the line beside the board on Lichess. macOS does the reading, on
+  your Mac, and only the result is kept. It understands English pages.
+- **A finished game on Lichess is no longer taken for another tab** (its page title changes to "Game Over").
+
 **Sturdier**
 
+- **A move that was another one gets put right.** If you hold a piece still over a square and then put it somewhere else,
+  the record now has the move you really played. It used to keep the wrong one and note a gap.
 - **Finds the right spot on chess.com from the start.** With the "Play the bots" popup over the board, MetalMate could
   settle exactly one square beside it. The grid lines still matched there, so it never noticed, and waited forever for
   a starting position or read a wrong one. It now checks that all 64 squares are board, and steps over if they aren't.

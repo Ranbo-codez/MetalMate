@@ -33,6 +33,8 @@ BG_TOL = 30.0        # RGB distance below which a pixel counts as background
 HINT_SHADE = 0.86    # sites mark where a held piece can go by darkening the square this much (dots, rings)
 HINT_TOL = 14.0      # RGB distance below which a pixel counts as such a mark
 LUM_WEIGHT = 1.5     # brightness vs. silhouette weight in the descriptor
+PLAIN_COLOUR = 0.6   # an empty square's colour may be this odd (highlighted) and still show plainly
+PLAIN_PIECE = 4.5    # a piece fits this many times better than any other if nothing covers it
 PROFILE_VERSION = 1
 MOSTLY_EDGES = 0.6   # share of edges in an area from which it can't be a board
 CLEAR_LINES = 0.75   # share of a board's inner grid lines that shows on a clearly visible one
@@ -124,8 +126,9 @@ def _ring_mode(ring: np.ndarray) -> np.ndarray:
     return ((ring * common).sum(axis=-1, dtype=np.float32) / common.sum(axis=1)).T
 
 
-def _backgrounds(squares: np.ndarray) -> np.ndarray:
-    """Each square's background colour. Big pieces (chess.com's, say) reach into the edge ring, so a
+def _backgrounds(squares: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Each square's background colour, and how odd its own colour is: 0 is the board's colour for that kind
+    of square, 1 as far from it as the other kind's. Big pieces (chess.com's, say) reach into the edge ring, so a
     per-square median can land on the piece. Instead, read the board's two square colours from all
     squares of each parity and use them wherever enough of the ring still shows that colour; only
     squares that don't (highlights) fall back to their own most common edge colour."""
@@ -135,10 +138,11 @@ def _backgrounds(squares: np.ndarray) -> np.ndarray:
     for parity in (False, True):
         bg[_PARITY == parity] = np.median(ring_med[_PARITY == parity], axis=0)
     showing = (_distance2(ring, bg) < BG_TOL ** 2).mean(axis=1)
-    own = np.flatnonzero(showing < 0.2)
-    if own.size:
-        bg[own] = _ring_mode(ring[:, own])
-    return bg
+    own = _ring_mode(ring)
+    gap = float(np.linalg.norm(bg[0] - bg[1]))                        # (squares 0 and 1 are of both kinds)
+    odd = np.linalg.norm(own - bg, axis=1) / gap if gap >= 10 else np.full(64, np.inf)  # or no board at all
+    bg[showing < 0.2] = own[showing < 0.2]
+    return bg, odd
 
 
 def highlighted_squares(img: np.ndarray, white_bottom: bool) -> set[chess.Square]:
@@ -192,11 +196,10 @@ def _flood_from_edge(open_: np.ndarray) -> np.ndarray:
     return np.unpackbits(out, axis=-1, bitorder="little").astype(bool)
 
 
-def _silhouettes(squares: np.ndarray) -> np.ndarray:
+def _silhouettes(squares: np.ndarray, bg: np.ndarray) -> np.ndarray:
     """Boolean piece masks: everything not flood-reachable from the square's edge through
     background-coloured pixels. Filling from the edge (rather than thresholding) keeps the
     inside of a white piece on a light square, as long as the piece has an outline."""
-    bg = _backgrounds(squares)                                        # (64, 3)
     d2 = _distance2(squares, bg)                                      # (64, C, C)
     # Textured boards need a looser match; measure the texture only on pixels near the background,
     # so piece pixels in the ring can't inflate it (which used to swallow whole pieces).
@@ -223,11 +226,13 @@ class Features:
     desc: np.ndarray      # (64, D) descriptors
     fill: np.ndarray      # (64,) fraction of the usable square area covered by a piece
     lum: np.ndarray       # (64,) mean brightness inside the piece (0..1)
+    odd: np.ndarray       # (64,) how far the square's colour is from the board's (see _backgrounds)
 
 
 def extract(img: np.ndarray) -> Features:
     squares = split_squares(img)
-    mask = _silhouettes(squares).astype(np.float32) * WEIGHT
+    bg, odd = _backgrounds(squares)
+    mask = _silhouettes(squares, bg).astype(np.float32) * WEIGHT
     r, g, b = squares
     lum = (r * _LUMA[0] + g * _LUMA[1] + b * _LUMA[2]) / 255.0
     area = mask.sum(axis=(1, 2))
@@ -238,6 +243,7 @@ def extract(img: np.ndarray) -> Features:
         desc=desc.astype(np.float32),
         fill=area / WEIGHT.sum(),
         lum=(lum * mask).sum(axis=(1, 2)) / np.maximum(area, 1.0),
+        odd=odd,
     )
 
 
@@ -281,6 +287,7 @@ class Recognition:
     grid: list[list[str]]   # 8x8 piece symbols as seen on screen ('.' = empty), row 0 = top
     fill: np.ndarray        # (8, 8)
     margin: np.ndarray      # (8, 8) runner-up distance / best distance; near 1 = unsure
+    clear: np.ndarray       # (8, 8) whether the square shows plainly: nothing covers it, and no doubt what's on it
 
     def placement(self, white_bottom: bool) -> str:
         """Board FEN (piece placement only) for the given orientation."""
@@ -410,7 +417,9 @@ def recognize(img: np.ndarray, profile: BoardProfile, features: Features | None 
             i = r * 8 + c
             row.append("." if f.fill[i] < profile.empty_fill else str(labels[best[i]]))
         grid.append(row)
-    return Recognition(grid, f.fill.reshape(8, 8), margin.reshape(8, 8))
+    empty = f.fill < profile.empty_fill
+    clear = np.where(empty, f.odd <= PLAIN_COLOUR, margin >= PLAIN_PIECE)
+    return Recognition(grid, f.fill.reshape(8, 8), margin.reshape(8, 8), clear.reshape(8, 8))
 
 
 def _line_strength(lines: np.ndarray) -> np.ndarray:
