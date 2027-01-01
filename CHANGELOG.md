@@ -20,9 +20,11 @@ Apple Silicon Mac; yours will differ.
 
 **Sturdier**
 
-- **Finds the board again wherever it goes.** When a game starts, chess.com can move its board by exactly one square;
-  MetalMate then kept looking one column beside it, waiting forever or reading a wrong position. It also took small
-  preview boards on a home page for the real one and, once they were gone, blamed the Screen Recording permission.
+- **Finds the right spot on chess.com from the start.** With the "Play the bots" popup over the board, MetalMate could
+  settle exactly one square beside it. The grid lines still matched there, so it never noticed, and waited forever for
+  a starting position or read a wrong one. It now checks that all 64 squares are board, and steps over if they aren't.
+- **Finds the board again wherever it goes.** MetalMate also took small preview boards on a home page for the real one
+  and, once they were gone, blamed the Screen Recording permission.
 - **Other tabs have their own board.** It's found there too, and your game's own spot is remembered for when you come
   back. A board that just sits on another page, like a puzzle, doesn't end your game, and a game played there gets its
   own record.

@@ -183,6 +183,54 @@ class LooksTest(unittest.TestCase):
             self.assertEqual(sent.call_count, 5)
 
 
+class BusyPageTest(unittest.TestCase):
+    """Pages full of photos or videos have edges everywhere. Searching one took most of a second."""
+
+    def busy(self, width=1512, height=949) -> np.ndarray:
+        rng = np.random.default_rng(3)
+        img = np.full((height, width, 3), 250, np.uint8)
+        img[150:650, 200:1100] = rng.integers(0, 255, (500, 900, 1), np.uint8)
+        for _ in range(400):
+            x, y = int(rng.integers(0, width - 130)), int(rng.integers(0, height - 15))
+            img[y:y + int(rng.integers(4, 13)), x:x + int(rng.integers(15, 120))] = rng.integers(0, 200, 3)
+        return img
+
+    def test_searching_it_is_quick(self):
+        img = self.busy()
+        times = []
+        for _ in range(3):
+            start = time.process_time()
+            self.assertIsNone(vision.find_board(img))
+            times.append(time.process_time() - start)
+        self.assertLess(min(times), 0.25)
+
+    def test_a_board_on_it_is_still_found(self):
+        b = chess.Board("r1bqk2r/pppp1ppp/2n2n2/2b1p3/2B1P3/2N2N2/PPPP1PPP/R1BQ1RK1 b kq - 7 5")
+        for x, y, n in ((60, 200, 560), (900, 300, 400)):
+            img = self.busy()
+            img[y:y + n, x:x + n] = GREEN.to_array(b, n)
+            found = vision.find_board(img)
+            self.assertIsNotNone(found)
+            self.assertLess(max(abs(a - c) for a, c in zip(found, (x, y, n, n))), 3)
+
+    def test_it_is_never_a_square_off(self):
+        """Small boards lose their lines when the page is shrunk for the search, and a spot one square away
+        then looks as good as the right one."""
+        rng = np.random.default_rng(11)
+        brown, b = BoardRenderer("brown"), chess.Board()
+        for _ in range(14):
+            for _ in range(4):
+                moves = list(b.legal_moves)
+                b.push(moves[int(rng.integers(0, len(moves)))])
+            n = int(rng.integers(170, 420))
+            x, y = int(rng.integers(0, 1512 - n)), int(rng.integers(0, 949 - n))
+            img = np.full((949, 1512, 3), (22, 21, 18), np.uint8)
+            img[y:y + n, x:x + n] = brown.to_array(b, n, lastmove=b.peek())
+            found = vision.find_board(img, 150)
+            self.assertIsNotNone(found, (x, y, n))
+            self.assertLess(max(abs(a - c) for a, c in zip(found, (x, y, n, n))), 0.1 * n / 8 + 1, (x, y, n))
+
+
 class EngineTest(unittest.TestCase):
     def worker(self, *flags):
         w = EngineWorker()

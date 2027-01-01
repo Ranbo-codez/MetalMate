@@ -158,5 +158,21 @@ class FindBoardTest(unittest.TestCase):
         self.assertIsNone(find_board(shot))
 
 
+class PopupTest(unittest.TestCase):
+    def test_a_popup_over_the_board_does_not_push_the_spot_aside(self):
+        """chess.com greets you with a popup that hides half of the board's lines and dims the rest. The
+        spot one square to the left then looked just as good, and MetalMate settled there."""
+        n, x, y = 568, 108, 92
+        page = np.full((888, 1200, 3), (30, 28, 26), np.uint8)
+        page[:, :60] = (20, 19, 17)
+        page[y:y + n, x:x + n] = BoardRenderer("green").to_array(chess.Board(), n)
+        page = (page * 0.35).astype(np.uint8)          # dimmed
+        page[214:700, 370:830] = (38, 37, 34)          # the popup, with a button on it
+        page[604:668, 402:798] = (120, 170, 70)
+        found = find_board(page, 150)
+        self.assertIsNotNone(found)
+        self.assertLess(max(abs(a - b) for a, b in zip(found, (x, y, n, n))), 3, found)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -278,6 +278,7 @@ class GameStore:
             copy = sqlite3.connect(str(half))
             try:
                 db.backup(copy)
+                copy.execute("PRAGMA journal_mode = DELETE")  # one file that's complete by itself
             finally:
                 copy.close()
             os.chmod(half, 0o600)

@@ -45,7 +45,8 @@ QUICK_INTERVAL_S = 0.25  # look at least this often while waiting for the oppone
 USUAL_INTERVAL_S = 0.5   # ...and all the time, unless the interval was set to more than this (the default)
 AWAY_INTERVAL_S = 1.0   # while the window is on another desktop (switching to it is noticed at once anyway)
 SMALLEST_BOARD = 150    # points; smaller ones on a page are previews, not where you play
-SEARCH_EVERY_S = 2.0    # searching a window for its board takes a moment: wait this long between searches
+SEARCH_EVERY_S = 2.0    # searching a window for its board takes a moment: wait this long between searches...
+SEARCH_AT_MOST_S = 4.0  # ...and a bit longer when the page keeps having none
 TEXT_FILE_DELAY_MS = 2500  # a game's text file is written once the moves pause
 REMEMBERED = 64         # positions whose finished analysis is kept, for looking back and forth
 WINDOW_SETTLE_S = 0.4   # a window that just came into view, moved or resized is read once it's still this long
@@ -586,7 +587,7 @@ class LiveSession(QObject):
         if time.monotonic() - self._last_detect < self._detect_backoff:
             return fallback
         self._last_detect = time.monotonic()
-        img = self._window_camera.window(info.id)
+        img = self._window_camera.window(info.id, small=True)
         # A page that hasn't changed since the last search still has no board on it.
         new = img is not None and self._first_time("search", img)
         found = find_board(img, SMALLEST_BOARD * img.shape[1] / info.w) if new else None
@@ -594,6 +595,7 @@ class LiveSession(QObject):
             self.log.info("trace search: %s picture, %s", "no" if img is None else "new" if new else "the same",
                           "found a board" if found else "nothing found")
         if found is None:
+            self._detect_backoff = min(SEARCH_AT_MOST_S, 1.25 * self._detect_backoff)
             return fallback
         self._tried.pop("search", None)  # a found board may have to be found again
         f = info.w / img.shape[1]
@@ -744,6 +746,8 @@ class LiveSession(QObject):
         waiting = self.tracker.board.turn != self.my_color() and self.settings.suggest_for == "me"
         if self._away:
             seconds = max(seconds, AWAY_INTERVAL_S)
+        elif self.board_absent or self._board_lost:  # some other page, maybe with a video on it
+            seconds = max(seconds, USUAL_INTERVAL_S)
         elif waiting or seconds <= USUAL_INTERVAL_S:
             seconds = min(seconds, QUICK_INTERVAL_S)
         return int(seconds * 1000)

@@ -34,6 +34,7 @@ HINT_SHADE = 0.86    # sites mark where a held piece can go by darkening the squ
 HINT_TOL = 14.0      # RGB distance below which a pixel counts as such a mark
 LUM_WEIGHT = 1.5     # brightness vs. silhouette weight in the descriptor
 PROFILE_VERSION = 1
+MOSTLY_EDGES = 0.6   # share of edges in an area from which it can't be a board
 CLEAR_LINES = 0.75   # share of a board's inner grid lines that shows on a clearly visible one
 MIN_LINES = 0.55     # share of a board's inner grid lines that must be visible to take it for one
 TOP_BOARDS = 6       # the best-looking spots that are examined closely
@@ -83,15 +84,15 @@ WEIGHT, RING_MASK, EDGE_MASK, INNER_MASK = _make_masks()
 _LUMA = np.array([0.299, 0.587, 0.114], np.float32)
 
 
-def split_squares(img: np.ndarray) -> np.ndarray:
+def split_squares(img: np.ndarray, across: int = 8) -> np.ndarray:
     """(H, W, 3) board crop -> its 64 squares as colour planes: (3, 64, CELL, CELL) bytes, row-major
     from the top-left. Planes of bytes keep the arithmetic that follows small and fast."""
     pil = Image.fromarray(img)
-    size = 8 * CELL
+    size = across * CELL
     shrinking = pil.width >= size and pil.height >= size
     pil = pil.resize((size, size), Image.BOX if shrinking else Image.BILINEAR)
     a = np.asarray(pil)[:, :, :3]
-    return a.reshape(8, CELL, 8, CELL, 3).transpose(4, 0, 2, 1, 3).reshape(3, 64, CELL, CELL)
+    return a.reshape(across, CELL, across, CELL, 3).transpose(4, 0, 2, 1, 3).reshape(3, across ** 2, CELL, CELL)
 
 
 _PARITY = ((np.arange(64) // 8 + np.arange(64) % 8) % 2).astype(bool)  # light/dark pattern, row-major
@@ -307,8 +308,8 @@ class Recognition:
 
 
 def off_by_whole_squares(img: np.ndarray) -> bool:
-    """Whether the outer row or column on some side of a crop isn't part of the board: the board is a whole
-    square (or several) further on. The grid lines still match then, so only the squares' colours tell."""
+    """Whether the board is a whole square (or several) away from a crop that should show just it: an outer
+    row or column isn't board. The grid lines still match then, so only the squares' colours tell."""
     if min(img.shape[:2]) < 64:
         return False
     colour = _ring_mode(split_squares(img)[:, :, RING_MASK]).reshape(8, 8, 3)
@@ -486,18 +487,51 @@ def shows_board(img: np.ndarray) -> bool:
     return min(crop.shape[:2]) >= 64 and _checker_contrast(crop) > 0.6
 
 
+def _settle(img: np.ndarray, x: float, y: float, w: float, h: float) -> tuple[float, float]:
+    """A spot that fits a board's grid, or the one a whole square beside it, whichever has more squares in
+    the board's two colours. With part of the board hidden (by a popup, say) they fit the grid equally well."""
+    sx, sy = w / 8, h / 8
+    left, top, right, bottom = (int(round(v)) for v in (x - sx, y - sy, x + 9 * sx, y + 9 * sy))
+    if min(right - left, bottom - top) < 80:
+        return x, y
+    H, W = img.shape[:2]
+    area = np.zeros((bottom - top, right - left, 3), np.uint8)  # the board and one square more on every side
+    t, l, b, r = max(0, top), max(0, left), min(H, bottom), min(W, right)
+    area[t - top:b - top, l - left:r - left] = img[t:b, l:r, :3]
+    rows, cols = y + sy * np.arange(-1, 9), x + sx * np.arange(-1, 9)
+    on_page = np.logical_and.outer((rows > -sy / 2) & (rows < H - sy / 2), (cols > -sx / 2) & (cols < W - sx / 2))
+    colour = _ring_mode(split_squares(area, 10)[:, :, RING_MASK])                              # (100, 3)
+    parity = np.add.outer(np.arange(10), np.arange(10)).ravel() % 2
+    # The board's colours are the ones that are common on squares of one kind and not on the other's. The
+    # page around it, or a popup over it, covers both kinds alike.
+    bins = (colour // 32).astype(np.int64) @ np.array([64, 8, 1])
+    counts = [np.bincount(bins[(parity == p) & on_page.ravel()], minlength=512) for p in (0, 1)]
+    own = np.empty((2, 3), np.float32)
+    for p in (0, 1):
+        shade = (counts[p] - counts[1 - p]).argmax()
+        own[p] = colour[(bins == shade) & (parity == p) & on_page.ravel()].mean(axis=0) if counts[p][shade] else 0
+    gap = float(np.linalg.norm(own[0] - own[1]))
+    if gap < 20:
+        return x, y
+    fits = (np.linalg.norm(colour - own[parity], axis=1) < 0.5 * gap).reshape(10, 10) & on_page
+    shifts = [(0, 0), *((dy, dx) for dy in (-1, 0, 1) for dx in (-1, 0, 1) if dx or dy)]  # as it is, unless better
+    dy, dx = max(shifts, key=lambda d: fits[1 + d[0]:9 + d[0], 1 + d[1]:9 + d[1]].sum())
+    return x + dx * sx, y + dy * sy
+
+
 def _by_importance(candidates: list[tuple]) -> list[tuple]:
     """Which of the spots (score, x, y, size), best score first, to examine, and in what order. Pages show
     small boards too (previews, other games); the one being played on is the biggest, even if pieces and
-    marks hide more of its lines. Sizes a little off from a board's real one score as well, so of spots
-    that mostly overlap only the best is looked at."""
+    marks hide more of its lines. But that's only between boards beside each other: of spots on top of each
+    other (the same board, a little off in size or place) the one that shows the most lines comes first."""
     spots: list[tuple] = []
     for c in candidates:
         _, x, y, L = c
-        if all(max(abs(x - a), abs(y - b), abs(L - m)) > 0.15 * m for _, a, b, m in spots):
+        if all(max(0, min(x + L, a + m) - max(x, a)) * max(0, min(y + L, b + m) - max(y, b)) < 0.1 * min(L, m) ** 2
+               for _, a, b, m in spots):
             spots.append(c)
     clear = sorted((c for c in spots if c[0] >= CLEAR_LINES), key=lambda c: -c[3])
-    return (clear + [c for c in spots if c not in clear])[:TOP_BOARDS]
+    return (clear + [c for c in spots if c not in clear] + [c for c in candidates if c not in spots])[:TOP_BOARDS]
 
 
 def find_board(img: np.ndarray, min_board_px: float = 160) -> tuple[float, float, float, float] | None:
@@ -540,26 +574,43 @@ def find_board(img: np.ndarray, min_board_px: float = 160) -> tuple[float, float
         col, row = down.max(axis=0), across.max(axis=1)
         best_x = sum(col[o:o + nx] for o in offsets)
         best_y = sum(row[o:o + ny] for o in offsets)
-        need = 14 * L * MIN_LINES
+        # With plenty of good spots in hand, only clear ones are still of interest.
+        enough = candidates[TOP_BOARDS - 1][0] if len(candidates) >= TOP_BOARDS else 0.0
+        need = 14 * L * max(MIN_LINES, min(CLEAR_LINES, enough))
         ys = np.flatnonzero(best_y + best_x.max() >= need)
         xs = np.flatnonzero(best_x + best_y.max() >= need)
         if not len(ys) or not len(xs):
             continue
-        total = sum(down[np.ix_(ys, xs + o)] + across[np.ix_(ys + o, xs)] for o in offsets)
+        if 3 * len(ys) * len(xs) < ny * nx:
+            total = sum(down[np.ix_(ys, xs + o)] + across[np.ix_(ys + o, xs)] for o in offsets)
+        else:  # nearly everywhere (a page full of pictures): one block is quicker than picking
+            ys, xs = np.arange(ys[0], ys[-1] + 1), np.arange(xs[0], xs[-1] + 1)
+            (t, b), (l, r) = (ys[0], ys[-1] + 1), (xs[0], xs[-1] + 1)
+            total = np.zeros((len(ys), len(xs)), np.float32)
+            for o in offsets:
+                total += down[t:b, l + o:r + o]
+                total += across[t + o:b + o, l:r]
         i, j = divmod(int(total.argmax()), len(xs))
-        candidates.append((float(total[i, j]) / (14 * L), int(xs[j]), int(ys[i]), L))
+        x0, y0, score = int(xs[j]), int(ys[i]), float(total[i, j]) / (14 * L)
+        # On a board the lines are edges and the squares mostly aren't; in a photo or a video everything is.
+        if score < MIN_LINES or float(ex[y0:y0 + L, x0:x0 + L].mean()) > MOSTLY_EDGES:
+            continue
+        candidates.append((score, x0, y0, L))
         candidates.sort(reverse=True)
 
     for score, x0, y0, L in _by_importance(candidates):
+        if _checker_contrast(small[y0:y0 + L, x0:x0 + L].astype(np.uint8)) < 0.3:
+            continue  # nothing like a chessboard, even allowing for the shrunken picture
         x, y, side = x0 / scale, y0 / scale, L / scale
         refined = refine_grid(img, x, y, side, side)
         if refined is not None:
             x, y, w, h = refined
         else:
             w = h = side
+        x, y = _settle(img, x, y, w, h)
         xi, yi = int(round(x)), int(round(y))
         crop = img[max(0, yi):yi + int(round(h)), max(0, xi):xi + int(round(w))]
-        if crop.shape[0] >= 64 and crop.shape[1] >= 64 and _checker_contrast(crop) > 0.6:
+        if min(crop.shape[:2]) >= 64 and _checker_contrast(crop) > 0.6:
             return x, y, w, h
     return None
 

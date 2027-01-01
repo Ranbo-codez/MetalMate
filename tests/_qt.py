@@ -34,7 +34,7 @@ def fake_window(test, info, picture) -> None:
     it shows (RGB). Everything above that, cameras included, is the real thing."""
     from unittest import mock
 
-    def pixels(_window_id, rect=None):
+    def pixels(_window_id, rect=None, small=False):
         img = picture()
         if rect is not None:
             x, y, w, h = (int(round(v)) for v in rect)

@@ -138,6 +138,9 @@ class LibraryTest(Folder):
         self.game(store)
         store.close()
         self.store().close()                                      # a normal start makes the copy
+        copy = sqlite3.connect(f"file:{self.dir / 'games.backup.sqlite3'}?mode=ro", uri=True)
+        self.assertEqual(copy.execute("SELECT COUNT(*) FROM moves").fetchone()[0], 3, "readable by itself")
+        copy.close()
         path = self.dir / "games.sqlite3"
         path.write_bytes(b"not a database at all" * 100)
         again = self.store()

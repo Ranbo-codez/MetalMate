@@ -188,8 +188,9 @@ class Camera:
         self._pixels: np.ndarray | None = None
         self._img: np.ndarray | None = None
 
-    def window(self, window_id: int, rect: tuple[float, float, float, float] | None = None) -> np.ndarray | None:
-        return self.develop(_window_pixels(window_id, rect)) if AVAILABLE else None
+    def window(self, window_id: int, rect: tuple[float, float, float, float] | None = None,
+               small: bool = False) -> np.ndarray | None:
+        return self.develop(_window_pixels(window_id, rect, small)) if AVAILABLE else None
 
     def develop(self, pixels: np.ndarray | None) -> np.ndarray | None:
         if pixels is None:

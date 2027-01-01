@@ -29,7 +29,7 @@ class MovingTest(WindowTest):
         return done()
 
     def test_an_unknown_board_that_moves_by_exactly_one_square(self):
-        """chess.com does this when a game starts. The grid lines still match, so MetalMate kept looking one
+        """The grid lines still match when the spot is off by whole squares, so MetalMate kept looking one
         column beside the board and waited for a starting position it could never see."""
         self.look()
         self.window = self.at(chess.Board(), X + N // 8)
