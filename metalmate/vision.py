@@ -34,6 +34,7 @@ HINT_SHADE = 0.86    # sites mark where a held piece can go by darkening the squ
 HINT_TOL = 14.0      # RGB distance below which a pixel counts as such a mark
 LUM_WEIGHT = 1.5     # brightness vs. silhouette weight in the descriptor
 PROFILE_VERSION = 1
+CLEAR_LINES = 0.75   # share of a board's inner grid lines that shows on a clearly visible one
 MIN_LINES = 0.55     # share of a board's inner grid lines that must be visible to take it for one
 TOP_BOARDS = 6       # the best-looking spots that are examined closely
 GRID_SAMPLES = 200   # rows (and columns) looked at when lining the grid up; more changes nothing
@@ -305,6 +306,24 @@ class Recognition:
         return "\n".join(" ".join(row) for row in self.grid)
 
 
+def off_by_whole_squares(img: np.ndarray) -> bool:
+    """Whether the outer row or column on some side of a crop isn't part of the board: the board is a whole
+    square (or several) further on. The grid lines still match then, so only the squares' colours tell."""
+    if min(img.shape[:2]) < 64:
+        return False
+    colour = _ring_mode(split_squares(img)[:, :, RING_MASK]).reshape(8, 8, 3)
+    parity = _PARITY.reshape(8, 8)
+    inner = np.zeros((8, 8), bool)
+    inner[1:7, 1:7] = True
+    light, dark = (np.median(colour[inner & (parity == p)], axis=0) for p in (False, True))
+    gap = float(np.linalg.norm(light - dark))
+    if gap < 20:
+        return False  # not a board at all
+    own = np.where(parity[..., None], dark, light)
+    strange = np.linalg.norm(colour - own, axis=-1) > 0.5 * gap
+    return any(line.sum() >= 4 for line in (strange[0], strange[7], strange[:, 0], strange[:, 7]))
+
+
 def grid_misalignment(img: np.ndarray) -> float | None:
     """How far (in squares) the board's grid lines are from where a crop of exactly the 8x8 squares
     puts them; None when no clear grid shows (e.g. a heavily textured board: then we can't tell)."""
@@ -467,7 +486,21 @@ def shows_board(img: np.ndarray) -> bool:
     return min(crop.shape[:2]) >= 64 and _checker_contrast(crop) > 0.6
 
 
-def find_board(img: np.ndarray, min_board_px: int = 160) -> tuple[float, float, float, float] | None:
+def _by_importance(candidates: list[tuple]) -> list[tuple]:
+    """Which of the spots (score, x, y, size), best score first, to examine, and in what order. Pages show
+    small boards too (previews, other games); the one being played on is the biggest, even if pieces and
+    marks hide more of its lines. Sizes a little off from a board's real one score as well, so of spots
+    that mostly overlap only the best is looked at."""
+    spots: list[tuple] = []
+    for c in candidates:
+        _, x, y, L = c
+        if all(max(abs(x - a), abs(y - b), abs(L - m)) > 0.15 * m for _, a, b, m in spots):
+            spots.append(c)
+    clear = sorted((c for c in spots if c[0] >= CLEAR_LINES), key=lambda c: -c[3])
+    return (clear + [c for c in spots if c not in clear])[:TOP_BOARDS]
+
+
+def find_board(img: np.ndarray, min_board_px: float = 160) -> tuple[float, float, float, float] | None:
     """Locate an 8x8 board anywhere in a screenshot. Returns (x, y, w, h) in img pixels.
 
     Every internal grid line of a board is an unbroken edge across the whole board (squares
@@ -507,7 +540,7 @@ def find_board(img: np.ndarray, min_board_px: int = 160) -> tuple[float, float, 
         col, row = down.max(axis=0), across.max(axis=1)
         best_x = sum(col[o:o + nx] for o in offsets)
         best_y = sum(row[o:o + ny] for o in offsets)
-        need = 14 * L * max(MIN_LINES, candidates[TOP_BOARDS - 1][0] if len(candidates) >= TOP_BOARDS else 0.0)
+        need = 14 * L * MIN_LINES
         ys = np.flatnonzero(best_y + best_x.max() >= need)
         xs = np.flatnonzero(best_x + best_y.max() >= need)
         if not len(ys) or not len(xs):
@@ -517,9 +550,7 @@ def find_board(img: np.ndarray, min_board_px: int = 160) -> tuple[float, float, 
         candidates.append((float(total[i, j]) / (14 * L), int(xs[j]), int(ys[i]), L))
         candidates.sort(reverse=True)
 
-    for score, x0, y0, L in candidates[:TOP_BOARDS]:
-        if score < MIN_LINES:
-            break
+    for score, x0, y0, L in _by_importance(candidates):
         x, y, side = x0 / scale, y0 / scale, L / scale
         refined = refine_grid(img, x, y, side, side)
         if refined is not None:

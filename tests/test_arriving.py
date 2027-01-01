@@ -43,7 +43,9 @@ def page(board: chess.Board, draw=None) -> np.ndarray:
     return img
 
 
-class ArrivingTest(unittest.TestCase):
+class WindowTest(unittest.TestCase):
+    """A session watching a browser window whose picture the test draws."""
+
     def setUp(self):
         self.s = new_session(self)
         self.window = page(chess.Board())
@@ -68,6 +70,8 @@ class ArrivingTest(unittest.TestCase):
         img = shape(GREEN.to_array(chess.Board(), N))
         return self.s.profiles.save(calibrate(img)[0], name, img)
 
+
+class ArrivingTest(WindowTest):
     def test_a_window_is_read_once_it_has_arrived(self):
         self.see(onscreen=False)
         self.assertIsNone(self.s.resolve()[0])

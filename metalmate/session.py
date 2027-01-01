@@ -33,9 +33,9 @@ from .profiles import POOR_MATCH, ProfileStore, mostly_sure, plausibility
 from .speech import Speaker, hint_words, move_words
 from .storage import GameStore, opponent_from_title
 from .tracker import GameTracker, is_continuation
-from .vision import (BLANK, MAX_GRID_OFFSET, CalibrationError, Features, GridError, calibrate,
+from .vision import (BLANK, MAX_GRID_OFFSET, NOT_A_BOARD, CalibrationError, Features, GridError, calibrate,
                      explain_calibration_failure, extract, find_board, grid_misalignment, highlighted_squares, is_blank,
-                     recognize, refine_grid, shows_board)
+                     off_by_whole_squares, recognize, refine_grid, shows_board)
 
 TRACE = bool(os.environ.get("METALMATE_TRACE"))  # diagnostic log of every frame and guide update
 
@@ -44,6 +44,7 @@ RECHECK_MS = 180        # an unexplained frame (a piece mid-move, several quick 
 QUICK_INTERVAL_S = 0.25  # look at least this often while waiting for the opponent's move...
 USUAL_INTERVAL_S = 0.5   # ...and all the time, unless the interval was set to more than this (the default)
 AWAY_INTERVAL_S = 1.0   # while the window is on another desktop (switching to it is noticed at once anyway)
+SMALLEST_BOARD = 150    # points; smaller ones on a page are previews, not where you play
 SEARCH_EVERY_S = 2.0    # searching a window for its board takes a moment: wait this long between searches
 TEXT_FILE_DELAY_MS = 2500  # a game's text file is written once the moves pause
 REMEMBERED = 64         # positions whose finished analysis is kept, for looking back and forth
@@ -123,6 +124,15 @@ class Source:
 # isn't its computer. MetalMate is for bots, practice and analysis, so it stays off there.
 _LIVE_GAME = re.compile(r"2 Player Chess - Chess\.com|"
                         r"^(Your turn|Waiting for opponent) - Play (?!Stockfish level).*lichess\.org")
+
+
+# What sites put in front of a page's title while a game goes on: "(2) " for messages, and whose turn it is.
+_TITLE_NEWS = re.compile(r"^(\(\d+\)\s*)?((Your turn|Waiting for opponent|Game over|Aborted)\s+-\s+)?")
+
+
+def page_of(title: str) -> str:
+    """A page's title without what changes on it during a game."""
+    return _TITLE_NEWS.sub("", title or "")
 
 
 LIVE_GAME_TEXT = ("This page is for live games against people, so MetalMate is paused here. "
@@ -221,11 +231,13 @@ class LiveSession(QObject):
         self._read_well = None      # the board profile that has read this board without trouble...
         self._trouble_since: float | None = None   # ...and since when it can't
         self._board_lost = False    # the marked area stopped looking like a board: find it again
+        self._spots: OrderedDict = OrderedDict()  # page title -> (window size, board rect) where it was read
         self._lost_frames = 0
         self._absent_frames = 0     # frames with no legal-looking board in view
         self.board_absent = False   # paused: the board isn't in view (another tab?)
         self._start_frames = 0      # consecutive frames showing the starting position
         self._away_seen = ("", 0)   # (placement, frames) of something unexplained seen on another tab
+        self._away_boards: set[str] = set()   # positions that stood still for a moment there
         self._flashing = False
         self._attention_shown = ""
         self.last_calibration: tuple[str | None, object] = (None, None)  # (failure kind, screenshot)
@@ -473,9 +485,12 @@ class LiveSession(QObject):
                 return None, f"Can't find the {s.app} window. Is it open?"
             s.window_id, s.pid = info.id, info.pid
             self._save_source()
-        if info.title != self.window_title:  # another page: look for its board straight away
+        if info.title != self.window_title:  # another page: its board may be somewhere else
             self.window_title = info.title
             self._last_detect, self._detect_backoff = 0.0, SEARCH_EVERY_S
+            size, rel = self._spots.get(page_of(info.title), (None, None))
+            if size == [info.w, info.h]:  # a page we've read before, say the game's own tab: same place as then
+                s.rel, self._board_lost, self._lost_frames = list(rel), False, 0
         if live_game_page(info.title):
             return None, LIVE_GAME_TEXT
         moving = self._window_moving(info)
@@ -535,15 +550,28 @@ class LiveSession(QObject):
                 or not self._first_time("line up", img):
             return
         off = grid_misalignment(img)
-        if off is not None and off > MAX_GRID_OFFSET:
+        if off is None or off <= MAX_GRID_OFFSET:
+            off = 1.0 if off_by_whole_squares(img) else 0.0
+        if off > MAX_GRID_OFFSET:
             self.log.info("board no longer lined up (off by %.2f of a square): looking for it again", off)
             self._board_lost = True
             self._same_spot_finds, self._detect_backoff, self._last_detect = 0, SEARCH_EVERY_S, 0.0
 
     def _note_lost(self, lost: bool) -> None:
+        """Whether this look at the board's spot showed the board. After a few without it the whole window
+        is searched: sites move their board when a game starts, and every page has it somewhere else."""
         if self.source is None or self.source.kind != "window":
             return
-        self._lost_frames = self._lost_frames + 1 if lost else 0
+        if not lost:
+            self._lost_frames, self._board_lost = 0, False
+            if self.source.rel is not None and self.source.win_size is not None:
+                page = page_of(self.window_title)
+                self._spots[page] = (list(self.source.win_size), list(self.source.rel))
+                self._spots.move_to_end(page)
+                while len(self._spots) > 24:
+                    self._spots.popitem(last=False)
+            return
+        self._lost_frames += 1
         if self._lost_frames >= 4 and not self._board_lost:
             self.log.info("board seems to have moved; looking for it again")
             self._board_lost = True
@@ -552,21 +580,21 @@ class LiveSession(QObject):
         """Find the board inside a window picked while it wasn't visible (at most every 2 s; less often
         when searches keep finding it exactly where it was, i.e. it didn't move: then the pieces just
         can't be read, and searching again won't help)."""
+        # Searching is slow; in between, and when it finds nothing, keep looking at the last known spot. But
+        # not for a board we've never read: whatever shows there now isn't worth a word.
+        fallback = self.source.rel is not None and (self.profile is not None or not self._board_lost)
         if time.monotonic() - self._last_detect < self._detect_backoff:
-            # Searching is slow; in between, keep reading the last known spot if there is one.
-            return self.source.rel is not None
+            return fallback
         self._last_detect = time.monotonic()
         img = self._window_camera.window(info.id)
         # A page that hasn't changed since the last search still has no board on it.
         new = img is not None and self._first_time("search", img)
-        found = find_board(img) if new else None
+        found = find_board(img, SMALLEST_BOARD * img.shape[1] / info.w) if new else None
         if TRACE:
             self.log.info("trace search: %s picture, %s", "no" if img is None else "new" if new else "the same",
                           "found a board" if found else "nothing found")
         if found is None:
-            if self.source.rel is not None and not self._board_lost:
-                return True  # resized but no board found yet: keep the old spot for now
-            return False
+            return fallback
         self._tried.pop("search", None)  # a found board may have to be found again
         f = info.w / img.shape[1]
         rel = [v * f for v in found]
@@ -639,6 +667,7 @@ class LiveSession(QObject):
                     if on_blank:
                         on_blank()
                     else:
+                        self._note_lost(True)  # or an empty part of another page
                         self.set_status(f"Waiting for {self.source.name if self.source else 'the board'} to "
                                         "be on screen.", "info")
                 elif img.size:
@@ -863,7 +892,7 @@ class LiveSession(QObject):
             self._mark_unsure()
             # Only ever keep pictures of a board: other pages are none of our business.
             if self._absent_frames == 2 and self._debug_saved < AUTO_DEBUG_FRAMES and shows_board(img) and \
-                    (not self._game_title or self.window_title == self._game_title):
+                    (not self._game_title or page_of(self.window_title) == page_of(self._game_title)):
                 self._debug_saved += 1
                 try:
                     self.log.info("unreadable board saved for diagnosis: %s", self.save_debug_snapshot(auto=True))
@@ -873,13 +902,12 @@ class LiveSession(QObject):
             if self._absent_frames >= 2 and not self.board_absent:
                 self.board_absent = True
                 self.speaker.stop()
-                self.log.info("board out of view (%s)", "same page" if self.window_title == self._game_title
+                self.log.info("board out of view (%s)", "same page" if page_of(self.window_title) == page_of(self._game_title)
                               else "another page")  # which page is nobody's business, not even the log's
                 self.set_status("The board isn't in view (another tab?). Your game is paused and carries on "
                                 "when it's back.", "info")
                 self._sync_overlay()
-            if not self._game_title or self.window_title == self._game_title:
-                self._note_lost(True)  # same page but no board: it may have moved
+            self._note_lost(True)
             return
         self._fine_tune(img, fit)
         if self.board_absent:
@@ -891,11 +919,13 @@ class LiveSession(QObject):
 
         # Looking at a different page of the same window (another tab)? Then only moves that follow
         # from your game count straight away; anything else must stay on screen for a few seconds.
-        away = bool(self._game_title) and self.source.kind == "window" and self.window_title != self._game_title
+        away = bool(self._game_title) and self.source.kind == "window" \
+            and page_of(self.window_title) != page_of(self._game_title)
         needed = max(2, int(3.0 / max(0.1, self.settings.interval_s))) if away else 2
 
         orientation = rec.start_orientation()
         if orientation is not None:
+            self._note_lost(False)
             played = bool(self.tracker.board.move_stack) or bool(self.history)
             if played or orientation != self.white_bottom:
                 self._start_frames += 1
@@ -920,10 +950,20 @@ class LiveSession(QObject):
         placement = rec.placement(self.white_bottom)
         seen, frames = self._away_seen
         self._away_seen = (placement, frames + 1 if seen == placement else 1)
-        allow = not away or self._away_seen[1] >= needed
+        if not away:
+            self._away_boards.clear()
+        elif self._away_seen[1] == 2:
+            self._away_boards.add(placement)
+        # A board on another page that just sits there (a puzzle, an old game) is no reason to give up a
+        # running game. One where somebody moves is.
+        playing = bool(self.history) and not self.tracker.board.is_game_over()
+        still = away and playing and len(self._away_boards) < 2
+        allow = (not away or self._away_seen[1] >= needed) and not still and not self._board_lost
         result = self.tracker.update(placement, fallback_turn=self.my_color(), allow_resync=allow,
                                      highlighted=lambda: highlighted_squares(img, self.white_bottom))
         if result.kind in ("pending", "invalid", "changing"):
+            if result.kind != "changing":
+                self._check_still_lined_up(img)  # a board read one column off makes no sense, or worse, some
             self._mark_unsure()
             if not away:
                 self._recheck_soon()
@@ -960,7 +1000,7 @@ class LiveSession(QObject):
                             "ok")
             self._position_changed()
         elif result.kind == "resync":
-            known = self._known_part(before, latest, placement)
+            known = None if away else self._known_part(before, latest, placement)
             if known is not None:
                 self._continue_after_gap(known)
                 self.set_status("Lost track of a few moves, so I carried on in the same game from what's on screen.",
@@ -974,6 +1014,9 @@ class LiveSession(QObject):
         elif result.kind == "invalid":
             self._note_lost(True)
             self.set_status("What's on screen isn't a legal position. Is something covering the board?", "warn")
+        elif result.kind == "pending" and still and self._away_seen[1] >= needed:
+            self.set_status("There's another board on this page. Your game is kept; I'll follow this one once a move "
+                            "is played on it.", "info")
         elif result.kind == "pending":
             self.set_status("Board is changing…", "info")
         elif result.kind == "changing":
@@ -1406,7 +1449,7 @@ class LiveSession(QObject):
         if info is None or not info.onscreen:
             return None
         full = self._window_camera.window(info.id)
-        found = find_board(full) if full is not None and full.size else None
+        found = find_board(full, SMALLEST_BOARD * full.shape[1] / info.w) if full is not None and full.size else None
         if found is None:
             return None
         rel = [v * info.w / full.shape[1] for v in found]
@@ -1507,13 +1550,14 @@ class LiveSession(QObject):
                 folder.mkdir(exist_ok=True)
                 Image.fromarray(img).save(folder / f"{time.strftime('%H%M%S')}-learn-{kind}.png")
             self._last_learn_kind = kind
-            if kind in ("not_a_board", "grid"):
+            if kind in (BLANK, NOT_A_BOARD, "grid"):
                 self._note_lost(True)  # it may have moved: look for it again
             elif quiet:
                 self._check_still_lined_up(img)  # e.g. another tab with its board somewhere else
             if quiet:
-                if kind == BLANK:
-                    self.set_status(message, "error")
+                if kind == BLANK:  # the spot is empty; that's only a matter of permission if macOS says so
+                    if not macos.screen_capture_allowed():
+                        self.set_status(message, "error")
                 elif kind == "grid":
                     self.set_status("I can see the starting position but the board seems to have moved. "
                                     "Looking for it…", "info")
