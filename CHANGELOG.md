@@ -1,6 +1,6 @@
 # Changelog
 
-## 1.5.0 (unreleased)
+## 1.5.0 (2027-01-01)
 
 A full pass over the code to make MetalMate faster, sturdier and safer. Numbers were measured on one
 Apple Silicon Mac; yours will differ.
